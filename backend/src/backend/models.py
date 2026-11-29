@@ -2,7 +2,7 @@ from enum import StrEnum
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 
 
 class CustomerRequest(BaseModel):
@@ -23,3 +23,7 @@ class WorkflowStatus(StrEnum):
 class OnboardingResponse(BaseModel):
     workflow_id: UUID
     status: WorkflowStatus
+    identity_verified: bool | None = None
+    risk_score: int | None = Field(default=None, ge=0, le=100, strict=True)
+    risk_reasons: list[str] | None = None
+    document: str | None = None
