@@ -17,6 +17,7 @@ __pycache__/
 !.env.example
 
 # Local databases
+.identityflow/
 *.db
 *.db-*
 *.sqlite

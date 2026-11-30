@@ -1,10 +1,11 @@
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import ANY, Mock
 from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
+from langsmith import get_tracing_context
 
-from backend.api.onboarding import onboarding_graph
 from backend.main import app
 from backend.models import CustomerRequest, WorkflowStatus
 from backend.workflows import services
@@ -15,6 +16,7 @@ CUSTOMER = {"full_name": "Ada Lovelace", "email": "customer@example.test", "coun
 def test_create_onboarding_completes_low_risk_customer() -> None:
     with TestClient(app) as client:
         response = client.post("/api/v1/onboarding", json=CUSTOMER)
+        saved = client.get(f"/api/v1/onboarding/{response.json()['workflow_id']}")
 
     assert response.status_code == 200
     body = response.json()
@@ -28,6 +30,8 @@ def test_create_onboarding_completes_low_risk_customer() -> None:
         "risk_reasons": [],
         "document": f"Mock onboarding document for workflow {workflow_id}",
     }
+    assert saved.status_code == 200
+    assert saved.json() == body
 
 
 @pytest.mark.parametrize(
@@ -73,16 +77,16 @@ def test_create_onboarding_handles_unexpected_workflow_exception(
 ) -> None:
     error = RuntimeError("internal workflow error")
     invoke = Mock(side_effect=error)
-    monkeypatch.setattr(onboarding_graph, "invoke", invoke)
 
     with TestClient(app) as client:
+        monkeypatch.setattr(app.state.onboarding_graph, "invoke", invoke)
         response = client.post("/api/v1/onboarding", json=CUSTOMER)
 
     assert response.status_code == 500
     assert response.json() == {"detail": "Onboarding workflow failed"}
     invoke.assert_called_once()
     graph_input = invoke.call_args.args[0]
-    assert graph_input["customer"] == CustomerRequest.model_validate(CUSTOMER)
+    assert graph_input["customer_email"] == CUSTOMER["email"]
     assert graph_input["workflow_id"].version == 4
     assert caplog.messages == [
         f"Onboarding workflow {graph_input['workflow_id']} failed (RuntimeError)"
@@ -99,7 +103,7 @@ def test_service_failure_does_not_expose_customer_data(
     with TestClient(app) as client:
         response = client.post("/api/v1/onboarding", json=CUSTOMER)
 
-    verify.assert_called_once_with(CustomerRequest.model_validate(CUSTOMER))
+    verify.assert_called_once_with(CUSTOMER["email"])
     assert response.status_code == 500
     assert response.json() == {"detail": "Onboarding workflow failed"}
     assert len(caplog.records) == 1
@@ -120,6 +124,12 @@ def test_service_failure_does_not_expose_customer_data(
         {},
         {"status": "unknown"},
         {"status": WorkflowStatus.PENDING},
+        {"status": WorkflowStatus.COMPLETED},
+        {
+            "status": WorkflowStatus.COMPLETED,
+            "identity_verified": False,
+            "risk_score": 90,
+        },
         {"status": WorkflowStatus.COMPLETED, "risk_score": True},
         {"status": WorkflowStatus.COMPLETED, "risk_score": 101},
         {"status": WorkflowStatus.COMPLETED, "generated_document": ["invalid"]},
@@ -128,9 +138,8 @@ def test_service_failure_does_not_expose_customer_data(
 def test_create_onboarding_handles_malformed_graph_result(
     result: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(onboarding_graph, "invoke", Mock(return_value=result))
-
     with TestClient(app) as client:
+        monkeypatch.setattr(app.state.onboarding_graph, "invoke", Mock(return_value=result))
         response = client.post("/api/v1/onboarding", json=CUSTOMER)
 
     assert response.status_code == 500
@@ -177,3 +186,131 @@ def test_create_onboarding_rejects_invalid_customer_fields(field: str, value: st
 
     assert response.status_code == 422
     assert response.json()["detail"][0]["loc"] == ["body", field]
+
+
+@pytest.mark.parametrize(("approved", "final_status"), [(True, "completed"), (False, "rejected")])
+def test_approval_after_application_restart(
+    approved: bool, final_status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generate = Mock(wraps=services.mock_generate_document)
+    ingest = Mock(wraps=services.ingest_customer)
+    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(services, "ingest_customer", ingest)
+
+    with TestClient(app) as client:
+        initial = client.post(
+            "/api/v1/onboarding",
+            json={**CUSTOMER, "email": "high-risk@example.test", "approved": True},
+        )
+        assert initial.status_code == 200
+        pending = initial.json()
+        assert pending["status"] == "awaiting_approval"
+        assert pending["document"] is None
+    generate.assert_not_called()
+    ingest.assert_not_called()
+    url = f"/api/v1/onboarding/{pending['workflow_id']}"
+
+    with TestClient(app) as client:
+        assert client.get(url).json() == pending
+        approval = client.post(f"{url}/approval", json={"approved": approved})
+        assert approval.status_code == 200
+        result = approval.json()
+        assert result == {
+            **pending,
+            "status": final_status,
+            "document": (
+                f"Mock onboarding document for workflow {pending['workflow_id']}" if approved else None
+            ),
+        }
+        assert client.get(url).json() == result
+        assert client.post(f"{url}/approval", json={"approved": True}).status_code == 409
+
+    if approved:
+        workflow_id = UUID(pending["workflow_id"])
+        generate.assert_called_once_with(workflow_id)
+        ingest.assert_called_once_with(workflow_id, result["document"], ANY)
+    else:
+        generate.assert_not_called()
+        ingest.assert_not_called()
+
+
+@pytest.mark.parametrize("email", ["customer@example.test", "unverified@example.test"])
+def test_terminal_workflow_cannot_be_approved(email: str) -> None:
+    with TestClient(app) as client:
+        initial = client.post("/api/v1/onboarding", json={**CUSTOMER, "email": email})
+        assert initial.status_code == 200
+        url = f"/api/v1/onboarding/{initial.json()['workflow_id']}"
+        assert client.post(f"{url}/approval", json={"approved": True}).status_code == 409
+        assert client.get(url).json() == initial.json()
+
+
+@pytest.mark.parametrize("payload", [{}, {"approved": "true"}, {"approved": 1}, {"approved": True, "extra": 1}])
+def test_approval_requires_an_explicit_boolean(payload: dict) -> None:
+    with TestClient(app) as client:
+        initial = client.post(
+            "/api/v1/onboarding", json={**CUSTOMER, "email": "high-risk@example.test"}
+        )
+        assert initial.status_code == 200
+        url = f"/api/v1/onboarding/{initial.json()['workflow_id']}"
+        assert client.post(f"{url}/approval", json=payload).status_code == 422
+        assert client.get(url).json() == initial.json()
+
+
+def test_database_isolation_and_unknown_workflows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with TestClient(app) as client:
+        initial = client.post("/api/v1/onboarding", json=CUSTOMER)
+        assert initial.status_code == 200
+        url = f"/api/v1/onboarding/{initial.json()['workflow_id']}"
+        assert client.get(url).status_code == 200
+
+    monkeypatch.setenv("IDENTITYFLOW_DB_PATH", str(tmp_path / "second.sqlite3"))
+    with TestClient(app) as client:
+        assert client.get(url).status_code == 404
+        assert client.post(f"{url}/approval", json={"approved": True}).status_code == 404
+
+
+def test_approval_failure_is_private_and_cannot_be_resumed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    email = "high-risk@example.test"
+    monkeypatch.setattr(
+        services, "mock_generate_document", Mock(side_effect=RuntimeError(email))
+    )
+    with TestClient(app) as client:
+        initial = client.post("/api/v1/onboarding", json={**CUSTOMER, "email": email})
+        assert initial.status_code == 200
+        workflow_id = initial.json()["workflow_id"]
+        url = f"/api/v1/onboarding/{workflow_id}"
+        response = client.post(f"{url}/approval", json={"approved": True})
+
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Onboarding workflow failed"}
+        saved = client.get(url)
+        assert saved.status_code == 200
+        assert saved.json()["status"] == "failed"
+        assert email not in saved.text
+        assert client.post(f"{url}/approval", json={"approved": True}).status_code == 409
+
+    assert caplog.messages == [f"Onboarding workflow {workflow_id} failed (RuntimeError)"]
+    assert caplog.records[0].exc_info is None
+    assert email not in caplog.text
+
+
+def test_api_disables_external_tracing_even_when_enabled_in_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    verify_identity = services.mock_verify_identity
+
+    def verify_without_tracing(email: str) -> bool:
+        assert get_tracing_context()["enabled"] is False
+        return verify_identity(email)
+
+    monkeypatch.setattr(services, "mock_verify_identity", verify_without_tracing)
+    with TestClient(app) as client:
+        response = client.post("/api/v1/onboarding", json=CUSTOMER)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed"

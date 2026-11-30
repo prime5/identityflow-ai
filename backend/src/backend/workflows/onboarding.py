@@ -1,15 +1,22 @@
+from collections.abc import Callable
+from functools import partial
 from typing import Literal, TypedDict
 from uuid import UUID
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
+from langgraph.types import RetryPolicy, interrupt
 
-from backend.models import CustomerRequest, WorkflowStatus
+from backend.models import ApprovalRequest, WorkflowStatus
 from backend.workflows import services
+from backend.workflows.storage import WorkflowStore
 
 
 class OnboardingInput(TypedDict):
     workflow_id: UUID
-    customer: CustomerRequest
+    customer_email: str
 
 
 class OnboardingStateUpdate(TypedDict, total=False):
@@ -18,6 +25,7 @@ class OnboardingStateUpdate(TypedDict, total=False):
     risk_reasons: list[str]
     generated_document: str
     status: WorkflowStatus
+    approval_granted: bool
 
 
 class OnboardingState(OnboardingInput, OnboardingStateUpdate):
@@ -34,13 +42,18 @@ def require_sensitive_step_eligibility(state: OnboardingState) -> None:
     if (
         state.get("identity_verified") is not True
         or state.get("status") is not WorkflowStatus.IN_PROGRESS
-        or validate_risk_score(state.get("risk_score")) >= services.HIGH_RISK_THRESHOLD
     ):
         raise ValueError("Onboarding state is ineligible for sensitive steps")
+    score = validate_risk_score(state.get("risk_score"))
+    if score >= services.HIGH_RISK_THRESHOLD:
+        if state.get("approval_granted") is not True:
+            raise ValueError("High-risk onboarding requires explicit approval")
+    elif "approval_granted" in state:
+        raise ValueError("Unexpected approval for low-risk onboarding")
 
 
 def verify_identity(state: OnboardingState) -> OnboardingStateUpdate:
-    verified = services.mock_verify_identity(state["customer"])
+    verified = services.mock_verify_identity(state["customer_email"])
     return {
         "identity_verified": verified,
         "status": WorkflowStatus.IN_PROGRESS if verified else WorkflowStatus.REJECTED,
@@ -48,7 +61,7 @@ def verify_identity(state: OnboardingState) -> OnboardingStateUpdate:
 
 
 def assess_risk(state: OnboardingState) -> OnboardingStateUpdate:
-    score, reasons = services.mock_assess_risk(state["customer"])
+    score, reasons = services.mock_assess_risk(state["customer_email"])
     score = validate_risk_score(score)
     return {
         "risk_score": score,
@@ -61,17 +74,39 @@ def assess_risk(state: OnboardingState) -> OnboardingStateUpdate:
     }
 
 
+def human_approval(state: OnboardingState) -> OnboardingStateUpdate:
+    if (
+        state.get("identity_verified") is not True
+        or state.get("status") is not WorkflowStatus.AWAITING_APPROVAL
+        or validate_risk_score(state.get("risk_score")) < services.HIGH_RISK_THRESHOLD
+        or "approval_granted" in state
+    ):
+        raise ValueError("Onboarding state is ineligible for approval")
+    decision = interrupt(
+        {"action": "approve_onboarding"},
+        response_schema=ApprovalRequest,
+    )
+    return {
+        "approval_granted": decision.approved,
+        "status": WorkflowStatus.IN_PROGRESS if decision.approved else WorkflowStatus.REJECTED,
+    }
+
+
 def generate_document(state: OnboardingState) -> OnboardingStateUpdate:
     require_sensitive_step_eligibility(state)
     return {"generated_document": services.mock_generate_document(state["workflow_id"])}
 
 
-def ingest_customer(state: OnboardingState) -> OnboardingStateUpdate:
+def ingest_customer(
+    state: OnboardingState, *, store: WorkflowStore | None = None
+) -> OnboardingStateUpdate:
     require_sensitive_step_eligibility(state)
     document = state.get("generated_document")
     if not isinstance(document, str) or not document.strip():
         raise ValueError("Onboarding requires a generated document before ingestion")
-    services.mock_ingest_customer(state["customer"], document)
+    if store is None:
+        raise ValueError("Missing ingestion store")
+    services.ingest_customer(state["workflow_id"], document, store)
     return {"status": WorkflowStatus.COMPLETED}
 
 
@@ -85,25 +120,79 @@ def after_identity(state: OnboardingState) -> Literal["assess_risk", "__end__"]:
     raise ValueError("Inconsistent onboarding identity result")
 
 
-def after_risk(state: OnboardingState) -> Literal["generate_document", "__end__"]:
+def after_risk(state: OnboardingState) -> Literal["generate_document", "human_approval"]:
+    if "approval_granted" in state:
+        raise ValueError("Unexpected approval before human review")
     if (
         state.get("identity_verified") is True
         and state.get("status") is WorkflowStatus.AWAITING_APPROVAL
         and validate_risk_score(state.get("risk_score")) >= services.HIGH_RISK_THRESHOLD
     ):
-        return END
+        return "human_approval"
     require_sensitive_step_eligibility(state)
     return "generate_document"
 
 
-builder = StateGraph(OnboardingState, input_schema=OnboardingInput)
-builder.add_node("verify_identity", verify_identity)
-builder.add_node("assess_risk", assess_risk)
-builder.add_node("generate_document", generate_document)
-builder.add_node("ingest_customer", ingest_customer)
-builder.add_edge(START, "verify_identity")
-builder.add_conditional_edges("verify_identity", after_identity)
-builder.add_conditional_edges("assess_risk", after_risk)
-builder.add_edge("generate_document", "ingest_customer")
-builder.add_edge("ingest_customer", END)
-onboarding_graph = builder.compile()
+def after_approval(state: OnboardingState) -> Literal["generate_document", "__end__"]:
+    if (
+        state.get("approval_granted") is False
+        and state.get("status") is WorkflowStatus.REJECTED
+        and state.get("identity_verified") is True
+        and validate_risk_score(state.get("risk_score")) >= services.HIGH_RISK_THRESHOLD
+    ):
+        return END
+    require_sensitive_step_eligibility(state)
+    if state.get("approval_granted") is not True:
+        raise ValueError("No approval decision was recorded")
+    return "generate_document"
+
+
+def build_onboarding_graph(
+    checkpointer: BaseCheckpointSaver, store: WorkflowStore, retry_policy: RetryPolicy
+) -> CompiledStateGraph:
+    def audited_node(
+        step: str, node: Callable[[OnboardingState], OnboardingStateUpdate]
+    ):
+        def run(state: OnboardingState, runtime: Runtime) -> OnboardingStateUpdate:
+            workflow_id = state["workflow_id"]
+            previous = state.get("status", WorkflowStatus.IN_PROGRESS)
+            attempt = runtime.execution_info.node_attempt
+            if attempt > 1:
+                store.record(workflow_id, "retry", previous, previous, step=step, attempt=attempt)
+            try:
+                updates = node(state)
+            except services.TransientServiceError:
+                pass
+            else:
+                event = {
+                    "verify_identity": "identity_outcome",
+                    "assess_risk": "risk_assessed",
+                }.get(step)
+                if step == "human_approval":
+                    event = "approved" if updates["approval_granted"] else "denied"
+                if event:
+                    store.record(workflow_id, event, previous, updates.get("status"), step=step)
+                return updates
+
+            # LangGraph logs retryable exceptions. Only give it a static message.
+            raise services.TransientServiceError("Transient onboarding service failure") from None
+
+        return run
+
+    builder = StateGraph(OnboardingState, input_schema=OnboardingInput)
+    service_nodes = {
+        "verify_identity": verify_identity,
+        "assess_risk": assess_risk,
+        "generate_document": generate_document,
+        "ingest_customer": partial(ingest_customer, store=store),
+    }
+    for step, node in service_nodes.items():
+        builder.add_node(step, audited_node(step, node), retry_policy=retry_policy)
+    builder.add_node("human_approval", audited_node("human_approval", human_approval))
+    builder.add_edge(START, "verify_identity")
+    builder.add_conditional_edges("verify_identity", after_identity)
+    builder.add_conditional_edges("assess_risk", after_risk)
+    builder.add_conditional_edges("human_approval", after_approval)
+    builder.add_edge("generate_document", "ingest_customer")
+    builder.add_edge("ingest_customer", END)
+    return builder.compile(checkpointer=checkpointer)

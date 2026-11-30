@@ -2,7 +2,7 @@ from enum import StrEnum
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints
 
 
 class CustomerRequest(BaseModel):
@@ -18,6 +18,7 @@ class WorkflowStatus(StrEnum):
     COMPLETED = "completed"
     REJECTED = "rejected"
     FAILED = "failed"
+    OUTCOME_UNKNOWN = "outcome_unknown"
 
 
 class OnboardingResponse(BaseModel):
@@ -27,3 +28,9 @@ class OnboardingResponse(BaseModel):
     risk_score: int | None = Field(default=None, ge=0, le=100, strict=True)
     risk_reasons: list[str] | None = None
     document: str | None = None
+
+
+class ApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approved: StrictBool

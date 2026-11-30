@@ -1,12 +1,14 @@
+from pathlib import Path
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 from uuid import UUID
 
 import pytest
-from langgraph.graph import END
+from langgraph.types import Command
 
-from backend.models import CustomerRequest, WorkflowStatus
+from backend.models import WorkflowStatus
 from backend.workflows import services
+from backend.workflows.checkpoints import open_onboarding_graph
 from backend.workflows.onboarding import (
     OnboardingInput,
     OnboardingState,
@@ -14,13 +16,17 @@ from backend.workflows.onboarding import (
     after_risk,
     generate_document,
     ingest_customer,
-    onboarding_graph,
 )
 
 WORKFLOW_ID = UUID("12345678-1234-4234-8234-123456789abc")
-CUSTOMER = CustomerRequest(
-    full_name="Test Customer", email="customer@example.test", country="GB"
-)
+CUSTOMER_EMAIL = "customer@example.test"
+CONFIG = {"configurable": {"thread_id": str(WORKFLOW_ID)}}
+
+
+@pytest.fixture
+def onboarding_graph(tmp_path: Path):
+    with open_onboarding_graph(tmp_path / "graph.sqlite3") as graph:
+        yield graph
 
 
 @pytest.mark.parametrize(
@@ -56,24 +62,28 @@ def test_onboarding_workflow(
     risk_score: int | None,
     risk_reasons: list[str] | None,
     monkeypatch: pytest.MonkeyPatch,
+    onboarding_graph,
 ) -> None:
-    customer = CustomerRequest(full_name="Test Customer", email=email, country="GB")
-    inputs: OnboardingInput = {"workflow_id": WORKFLOW_ID, "customer": customer}
+    inputs: OnboardingInput = {"workflow_id": WORKFLOW_ID, "customer_email": email}
 
     generate = Mock(wraps=services.mock_generate_document)
-    ingest = Mock(wraps=services.mock_ingest_customer)
+    ingest = Mock(wraps=services.ingest_customer)
     monkeypatch.setattr(services, "mock_generate_document", generate)
-    monkeypatch.setattr(services, "mock_ingest_customer", ingest)
+    monkeypatch.setattr(services, "ingest_customer", ingest)
 
-    events = list(onboarding_graph.stream(inputs, stream_mode=["updates", "values"]))
-    executed_nodes = [node for mode, event in events if mode == "updates" for node in event]
+    events = list(onboarding_graph.stream(inputs, CONFIG, stream_mode=["updates", "values"]))
+    updates = [event for mode, event in events if mode == "updates"]
+    executed_nodes = [node for event in updates for node in event if node != "__interrupt__"]
     final_state = [event for mode, event in events if mode == "values"][-1]
 
     assert executed_nodes == expected_nodes
     assert final_state["workflow_id"] == WORKFLOW_ID
-    assert final_state["customer"] == customer
+    assert final_state["customer_email"] == email
     assert final_state["identity_verified"] is (status != WorkflowStatus.REJECTED)
     assert final_state["status"] == status
+    assert any("__interrupt__" in event for event in updates) is (
+        status is WorkflowStatus.AWAITING_APPROVAL
+    )
     if risk_score is None:
         assert "risk_score" not in final_state
         assert "risk_reasons" not in final_state
@@ -85,7 +95,7 @@ def test_onboarding_workflow(
             f"Mock onboarding document for workflow {WORKFLOW_ID}"
         )
         generate.assert_called_once_with(WORKFLOW_ID)
-        ingest.assert_called_once_with(customer, final_state["generated_document"])
+        ingest.assert_called_once_with(WORKFLOW_ID, final_state["generated_document"], ANY)
     else:
         assert "generated_document" not in final_state
         generate.assert_not_called()
@@ -97,11 +107,13 @@ def test_onboarding_workflow(
     [(69, WorkflowStatus.COMPLETED), (70, WorkflowStatus.AWAITING_APPROVAL)],
 )
 def test_risk_threshold_routing(
-    score: int, status: WorkflowStatus, monkeypatch: pytest.MonkeyPatch
+    score: int, status: WorkflowStatus, monkeypatch: pytest.MonkeyPatch, onboarding_graph
 ) -> None:
     monkeypatch.setattr(services, "mock_assess_risk", Mock(return_value=(score, [])))
 
-    result = onboarding_graph.invoke({"workflow_id": WORKFLOW_ID, "customer": CUSTOMER})
+    result = onboarding_graph.invoke(
+        {"workflow_id": WORKFLOW_ID, "customer_email": CUSTOMER_EMAIL}, CONFIG
+    )
 
     assert result["risk_score"] == score
     assert result["status"] == status
@@ -121,7 +133,7 @@ def test_risk_threshold_routing(
     ],
 )
 def test_after_identity_fails_closed(verified: object, status: object) -> None:
-    state = {"workflow_id": WORKFLOW_ID, "customer": CUSTOMER, "status": status}
+    state = {"workflow_id": WORKFLOW_ID, "customer_email": CUSTOMER_EMAIL, "status": status}
     if verified is not None:
         state["identity_verified"] = verified
 
@@ -154,7 +166,7 @@ def test_risk_routing_and_sensitive_nodes_fail_closed(
 ) -> None:
     state = {
         "workflow_id": WORKFLOW_ID,
-        "customer": CUSTOMER,
+        "customer_email": CUSTOMER_EMAIL,
         "identity_verified": True,
         "status": WorkflowStatus.IN_PROGRESS,
         "generated_document": "Mock document",
@@ -163,7 +175,7 @@ def test_risk_routing_and_sensitive_nodes_fail_closed(
     generate = Mock()
     ingest = Mock()
     monkeypatch.setattr(services, "mock_generate_document", generate)
-    monkeypatch.setattr(services, "mock_ingest_customer", ingest)
+    monkeypatch.setattr(services, "ingest_customer", ingest)
 
     for step in (after_risk, generate_document, ingest_customer):
         with pytest.raises(ValueError):
@@ -173,12 +185,12 @@ def test_risk_routing_and_sensitive_nodes_fail_closed(
     ingest.assert_not_called()
 
 
-def test_awaiting_approval_ends_but_cannot_run_sensitive_nodes(
+def test_awaiting_approval_routes_to_human_but_cannot_run_sensitive_nodes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state = OnboardingState(
         workflow_id=WORKFLOW_ID,
-        customer=CUSTOMER,
+        customer_email=CUSTOMER_EMAIL,
         identity_verified=True,
         status=WorkflowStatus.AWAITING_APPROVAL,
         risk_score=100,
@@ -187,9 +199,9 @@ def test_awaiting_approval_ends_but_cannot_run_sensitive_nodes(
     generate = Mock()
     ingest = Mock()
     monkeypatch.setattr(services, "mock_generate_document", generate)
-    monkeypatch.setattr(services, "mock_ingest_customer", ingest)
+    monkeypatch.setattr(services, "ingest_customer", ingest)
 
-    assert after_risk(state) == END
+    assert after_risk(state) == "human_approval"
     for step in (generate_document, ingest_customer):
         with pytest.raises(ValueError):
             step(state)
@@ -204,7 +216,7 @@ def test_ingestion_requires_a_valid_document(
 ) -> None:
     state = {
         "workflow_id": WORKFLOW_ID,
-        "customer": CUSTOMER,
+        "customer_email": CUSTOMER_EMAIL,
         "identity_verified": True,
         "status": WorkflowStatus.IN_PROGRESS,
         "risk_score": 0,
@@ -212,8 +224,68 @@ def test_ingestion_requires_a_valid_document(
     if document is not None:
         state["generated_document"] = document
     ingest = Mock()
-    monkeypatch.setattr(services, "mock_ingest_customer", ingest)
+    monkeypatch.setattr(services, "ingest_customer", ingest)
 
     with pytest.raises(ValueError, match="requires a generated document"):
         ingest_customer(cast(OnboardingState, state))
+    ingest.assert_not_called()
+
+
+def test_checkpoint_recovery_resumes_only_pending_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "restart.sqlite3"
+    verify = Mock(wraps=services.mock_verify_identity)
+    assess = Mock(wraps=services.mock_assess_risk)
+    generate = Mock(wraps=services.mock_generate_document)
+    ingest = Mock(wraps=services.ingest_customer)
+    monkeypatch.setattr(services, "mock_verify_identity", verify)
+    monkeypatch.setattr(services, "mock_assess_risk", assess)
+    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(services, "ingest_customer", ingest)
+    email = "high-risk@example.test"
+
+    with open_onboarding_graph(database) as graph:
+        result = graph.invoke(
+            {"workflow_id": WORKFLOW_ID, "customer_email": email, "approval_granted": True},
+            CONFIG,
+        )
+        assert result["status"] is WorkflowStatus.AWAITING_APPROVAL
+        assert "approval_granted" not in result
+        assert result["__interrupt__"][0].value == {"action": "approve_onboarding"}
+        generate.assert_not_called()
+        ingest.assert_not_called()
+
+    with open_onboarding_graph(database) as graph:
+        snapshot = graph.get_state(CONFIG)
+        assert snapshot.next == ("human_approval",)
+        assert snapshot.interrupts
+        result = graph.invoke(Command(resume={"approved": True}), CONFIG)
+        assert result["status"] is WorkflowStatus.COMPLETED
+        assert result["approval_granted"] is True
+        assert result["risk_score"] == 90
+        assert result["risk_reasons"] == ["Synthetic high-risk scenario"]
+        assert not graph.get_state(CONFIG).interrupts
+
+    verify.assert_called_once_with(email)
+    assess.assert_called_once_with(email)
+    generate.assert_called_once_with(WORKFLOW_ID)
+    ingest.assert_called_once_with(WORKFLOW_ID, result["generated_document"], ANY)
+
+
+def test_invalid_direct_resume_cannot_reach_sensitive_services(
+    onboarding_graph, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generate = Mock()
+    ingest = Mock()
+    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(services, "ingest_customer", ingest)
+    onboarding_graph.invoke(
+        {"workflow_id": WORKFLOW_ID, "customer_email": "high-risk@example.test"}, CONFIG
+    )
+
+    with pytest.raises(ValueError):
+        onboarding_graph.invoke(Command(resume={"approved": "true"}), CONFIG)
+
+    generate.assert_not_called()
     ingest.assert_not_called()
