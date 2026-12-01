@@ -11,6 +11,13 @@ from langgraph.types import RetryPolicy, interrupt
 
 from backend.models import ApprovalRequest, WorkflowStatus
 from backend.workflows import services
+from backend.workflows.documents import (
+    DocumentDraft,
+    DocumentGenerator,
+    OnboardingDocument,
+    assemble_document,
+    risk_band,
+)
 from backend.workflows.storage import WorkflowStore
 
 
@@ -38,7 +45,7 @@ def validate_risk_score(score: object) -> int:
     return score
 
 
-def require_sensitive_step_eligibility(state: OnboardingState) -> None:
+def require_sensitive_step_eligibility(state: OnboardingState) -> int:
     if (
         state.get("identity_verified") is not True
         or state.get("status") is not WorkflowStatus.IN_PROGRESS
@@ -50,6 +57,7 @@ def require_sensitive_step_eligibility(state: OnboardingState) -> None:
             raise ValueError("High-risk onboarding requires explicit approval")
     elif "approval_granted" in state:
         raise ValueError("Unexpected approval for low-risk onboarding")
+    return score
 
 
 def verify_identity(state: OnboardingState) -> OnboardingStateUpdate:
@@ -60,8 +68,12 @@ def verify_identity(state: OnboardingState) -> OnboardingStateUpdate:
     }
 
 
-def assess_risk(state: OnboardingState) -> OnboardingStateUpdate:
-    score, reasons = services.mock_assess_risk(state["customer_email"])
+def assess_risk(
+    state: OnboardingState,
+    *,
+    assessor: Callable[[str], tuple[int, list[str]]] | None = None,
+) -> OnboardingStateUpdate:
+    score, reasons = (assessor or services.mock_assess_risk)(state["customer_email"])
     score = validate_risk_score(score)
     return {
         "risk_score": score,
@@ -92,18 +104,31 @@ def human_approval(state: OnboardingState) -> OnboardingStateUpdate:
     }
 
 
-def generate_document(state: OnboardingState) -> OnboardingStateUpdate:
-    require_sensitive_step_eligibility(state)
-    return {"generated_document": services.mock_generate_document(state["workflow_id"])}
+def generate_document(
+    state: OnboardingState, *, generator: DocumentGenerator
+) -> OnboardingStateUpdate:
+    score = require_sensitive_step_eligibility(state)
+    draft = generator.generate(risk_band(score))
+    document = assemble_document(state["workflow_id"], score, state.get("approval_granted"), draft)
+    return {"generated_document": document.model_dump_json()}
 
 
 def ingest_customer(
     state: OnboardingState, *, store: WorkflowStore | None = None
 ) -> OnboardingStateUpdate:
-    require_sensitive_step_eligibility(state)
+    score = require_sensitive_step_eligibility(state)
     document = state.get("generated_document")
     if not isinstance(document, str) or not document.strip():
         raise ValueError("Onboarding requires a generated document before ingestion")
+    parsed = OnboardingDocument.model_validate_json(document)
+    expected = assemble_document(
+        state["workflow_id"],
+        score,
+        state.get("approval_granted"),
+        DocumentDraft(summary=parsed.summary, next_steps=parsed.next_steps),
+    )
+    if parsed != expected:
+        raise ValueError("Onboarding document does not match authorized workflow facts")
     if store is None:
         raise ValueError("Missing ingestion store")
     services.ingest_customer(state["workflow_id"], document, store)
@@ -148,7 +173,11 @@ def after_approval(state: OnboardingState) -> Literal["generate_document", "__en
 
 
 def build_onboarding_graph(
-    checkpointer: BaseCheckpointSaver, store: WorkflowStore, retry_policy: RetryPolicy
+    checkpointer: BaseCheckpointSaver,
+    store: WorkflowStore,
+    retry_policy: RetryPolicy,
+    generator: DocumentGenerator,
+    risk_assessor: Callable[[str], tuple[int, list[str]]] | None = None,
 ) -> CompiledStateGraph:
     def audited_node(
         step: str, node: Callable[[OnboardingState], OnboardingStateUpdate]
@@ -182,8 +211,8 @@ def build_onboarding_graph(
     builder = StateGraph(OnboardingState, input_schema=OnboardingInput)
     service_nodes = {
         "verify_identity": verify_identity,
-        "assess_risk": assess_risk,
-        "generate_document": generate_document,
+        "assess_risk": partial(assess_risk, assessor=risk_assessor),
+        "generate_document": partial(generate_document, generator=generator),
         "ingest_customer": partial(ingest_customer, store=store),
     }
     for step, node in service_nodes.items():

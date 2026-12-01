@@ -26,6 +26,7 @@ __pycache__/
 *.sqlite3-*
 
 # Build artifacts
+evaluation-report.json
 build/
 dist/
 *.egg-info/

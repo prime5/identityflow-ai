@@ -1,3 +1,4 @@
+from functools import partial
 from pathlib import Path
 from typing import cast
 from unittest.mock import ANY, Mock
@@ -8,6 +9,7 @@ from langgraph.types import Command
 
 from backend.models import WorkflowStatus
 from backend.workflows import services
+from backend.workflows.documents import FakeDocumentGenerator, OnboardingDocument
 from backend.workflows.checkpoints import open_onboarding_graph
 from backend.workflows.onboarding import (
     OnboardingInput,
@@ -66,9 +68,9 @@ def test_onboarding_workflow(
 ) -> None:
     inputs: OnboardingInput = {"workflow_id": WORKFLOW_ID, "customer_email": email}
 
-    generate = Mock(wraps=services.mock_generate_document)
+    generate = Mock(wraps=FakeDocumentGenerator().generate)
     ingest = Mock(wraps=services.ingest_customer)
-    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(FakeDocumentGenerator, "generate", generate)
     monkeypatch.setattr(services, "ingest_customer", ingest)
 
     events = list(onboarding_graph.stream(inputs, CONFIG, stream_mode=["updates", "values"]))
@@ -91,10 +93,10 @@ def test_onboarding_workflow(
         assert final_state["risk_score"] == risk_score
         assert final_state["risk_reasons"] == risk_reasons
     if status == WorkflowStatus.COMPLETED:
-        assert final_state["generated_document"] == (
-            f"Mock onboarding document for workflow {WORKFLOW_ID}"
-        )
-        generate.assert_called_once_with(WORKFLOW_ID)
+        document = OnboardingDocument.model_validate_json(final_state["generated_document"])
+        assert document.workflow_id == WORKFLOW_ID
+        assert document.risk_score == risk_score
+        generate.assert_called_once_with("low")
         ingest.assert_called_once_with(WORKFLOW_ID, final_state["generated_document"], ANY)
     else:
         assert "generated_document" not in final_state
@@ -174,10 +176,11 @@ def test_risk_routing_and_sensitive_nodes_fail_closed(
     }
     generate = Mock()
     ingest = Mock()
-    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(FakeDocumentGenerator, "generate", generate)
     monkeypatch.setattr(services, "ingest_customer", ingest)
 
-    for step in (after_risk, generate_document, ingest_customer):
+    steps = (after_risk, partial(generate_document, generator=FakeDocumentGenerator()), ingest_customer)
+    for step in steps:
         with pytest.raises(ValueError):
             step(cast(OnboardingState, state))
 
@@ -198,11 +201,11 @@ def test_awaiting_approval_routes_to_human_but_cannot_run_sensitive_nodes(
     )
     generate = Mock()
     ingest = Mock()
-    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(FakeDocumentGenerator, "generate", generate)
     monkeypatch.setattr(services, "ingest_customer", ingest)
 
     assert after_risk(state) == "human_approval"
-    for step in (generate_document, ingest_customer):
+    for step in (partial(generate_document, generator=FakeDocumentGenerator()), ingest_customer):
         with pytest.raises(ValueError):
             step(state)
 
@@ -237,11 +240,11 @@ def test_checkpoint_recovery_resumes_only_pending_nodes(
     database = tmp_path / "restart.sqlite3"
     verify = Mock(wraps=services.mock_verify_identity)
     assess = Mock(wraps=services.mock_assess_risk)
-    generate = Mock(wraps=services.mock_generate_document)
+    generate = Mock(wraps=FakeDocumentGenerator().generate)
     ingest = Mock(wraps=services.ingest_customer)
     monkeypatch.setattr(services, "mock_verify_identity", verify)
     monkeypatch.setattr(services, "mock_assess_risk", assess)
-    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(FakeDocumentGenerator, "generate", generate)
     monkeypatch.setattr(services, "ingest_customer", ingest)
     email = "high-risk@example.test"
 
@@ -269,7 +272,7 @@ def test_checkpoint_recovery_resumes_only_pending_nodes(
 
     verify.assert_called_once_with(email)
     assess.assert_called_once_with(email)
-    generate.assert_called_once_with(WORKFLOW_ID)
+    generate.assert_called_once_with("high")
     ingest.assert_called_once_with(WORKFLOW_ID, result["generated_document"], ANY)
 
 
@@ -278,7 +281,7 @@ def test_invalid_direct_resume_cannot_reach_sensitive_services(
 ) -> None:
     generate = Mock()
     ingest = Mock()
-    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(FakeDocumentGenerator, "generate", generate)
     monkeypatch.setattr(services, "ingest_customer", ingest)
     onboarding_graph.invoke(
         {"workflow_id": WORKFLOW_ID, "customer_email": "high-risk@example.test"}, CONFIG

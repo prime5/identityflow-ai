@@ -9,6 +9,7 @@ from langsmith import get_tracing_context
 from backend.main import app
 from backend.models import CustomerRequest, WorkflowStatus
 from backend.workflows import services
+from backend.workflows.documents import FakeDocumentGenerator, OnboardingDocument
 
 CUSTOMER = {"full_name": "Ada Lovelace", "email": "customer@example.test", "country": "GB"}
 
@@ -28,8 +29,13 @@ def test_create_onboarding_completes_low_risk_customer() -> None:
         "identity_verified": True,
         "risk_score": 10,
         "risk_reasons": [],
-        "document": f"Mock onboarding document for workflow {workflow_id}",
+        "document": body["document"],
     }
+    document = OnboardingDocument.model_validate_json(body["document"])
+    assert document.workflow_id == workflow_id
+    assert document.identity_verified is True
+    assert document.risk_score == 10
+    assert document.approval_granted is None
     assert saved.status_code == 200
     assert saved.json() == body
 
@@ -192,9 +198,9 @@ def test_create_onboarding_rejects_invalid_customer_fields(field: str, value: st
 def test_approval_after_application_restart(
     approved: bool, final_status: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    generate = Mock(wraps=services.mock_generate_document)
+    generate = Mock(wraps=FakeDocumentGenerator().generate)
     ingest = Mock(wraps=services.ingest_customer)
-    monkeypatch.setattr(services, "mock_generate_document", generate)
+    monkeypatch.setattr(FakeDocumentGenerator, "generate", generate)
     monkeypatch.setattr(services, "ingest_customer", ingest)
 
     with TestClient(app) as client:
@@ -218,16 +224,18 @@ def test_approval_after_application_restart(
         assert result == {
             **pending,
             "status": final_status,
-            "document": (
-                f"Mock onboarding document for workflow {pending['workflow_id']}" if approved else None
-            ),
+            "document": result["document"] if approved else None,
         }
         assert client.get(url).json() == result
         assert client.post(f"{url}/approval", json={"approved": True}).status_code == 409
 
     if approved:
         workflow_id = UUID(pending["workflow_id"])
-        generate.assert_called_once_with(workflow_id)
+        document = OnboardingDocument.model_validate_json(result["document"])
+        assert document.workflow_id == workflow_id
+        assert document.risk_score == 90
+        assert document.approval_granted is True
+        generate.assert_called_once_with("high")
         ingest.assert_called_once_with(workflow_id, result["document"], ANY)
     else:
         generate.assert_not_called()
@@ -276,7 +284,7 @@ def test_approval_failure_is_private_and_cannot_be_resumed(
 ) -> None:
     email = "high-risk@example.test"
     monkeypatch.setattr(
-        services, "mock_generate_document", Mock(side_effect=RuntimeError(email))
+        FakeDocumentGenerator, "generate", Mock(side_effect=RuntimeError(email))
     )
     with TestClient(app) as client:
         initial = client.post("/api/v1/onboarding", json={**CUSTOMER, "email": email})

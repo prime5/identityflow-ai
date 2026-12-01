@@ -20,10 +20,6 @@ def mock_assess_risk(email: str) -> tuple[int, list[str]]:
     return 10, []
 
 
-def mock_generate_document(workflow_id: UUID) -> str:
-    return f"Mock onboarding document for workflow {workflow_id}"
-
-
 def ingest_customer(workflow_id: UUID, document: str, store: WorkflowStore) -> UUID:
     """Persist the simulated receipt, without storing the customer or document."""
     try:

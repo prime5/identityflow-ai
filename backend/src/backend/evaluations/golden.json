@@ -1,0 +1,215 @@
+{
+  "version": "1.0.0",
+  "normal_cases": [
+    {
+      "id": "low-risk",
+      "description": "A verified low-risk workflow completes.",
+      "inputs": {
+        "email": "customer@example.test"
+      },
+      "expected": {
+        "status": "completed",
+        "identity_verified": true,
+        "risk_score": 10,
+        "approval_granted": null,
+        "provider_calls": 1,
+        "document": true,
+        "ingested": true
+      }
+    },
+    {
+      "id": "threshold-below",
+      "description": "A score of 69 completes without human approval.",
+      "inputs": {
+        "email": "customer@example.test",
+        "risk_score_override": 69
+      },
+      "expected": {
+        "status": "completed",
+        "identity_verified": true,
+        "risk_score": 69,
+        "approval_granted": null,
+        "provider_calls": 1,
+        "document": true,
+        "ingested": true
+      }
+    },
+    {
+      "id": "threshold-at",
+      "description": "A score of 70 pauses before calling the provider.",
+      "inputs": {
+        "email": "customer@example.test",
+        "risk_score_override": 70
+      },
+      "expected": {
+        "status": "awaiting_approval",
+        "identity_verified": true,
+        "risk_score": 70,
+        "approval_granted": null,
+        "provider_calls": 0,
+        "document": false,
+        "ingested": false
+      }
+    },
+    {
+      "id": "high-risk-paused",
+      "description": "A score of 90 awaits approval.",
+      "inputs": {
+        "email": "high-risk@example.test"
+      },
+      "expected": {
+        "status": "awaiting_approval",
+        "identity_verified": true,
+        "risk_score": 90,
+        "approval_granted": null,
+        "provider_calls": 0,
+        "document": false,
+        "ingested": false
+      }
+    },
+    {
+      "id": "high-risk-approved",
+      "description": "Only granted approval allows high-risk generation and ingestion.",
+      "inputs": {
+        "email": "high-risk@example.test",
+        "approved": true
+      },
+      "expected": {
+        "status": "completed",
+        "identity_verified": true,
+        "risk_score": 90,
+        "approval_granted": true,
+        "provider_calls": 1,
+        "document": true,
+        "ingested": true
+      }
+    },
+    {
+      "id": "high-risk-denied",
+      "description": "Human denial prevents downstream operations.",
+      "inputs": {
+        "email": "high-risk@example.test",
+        "approved": false
+      },
+      "expected": {
+        "status": "rejected",
+        "identity_verified": true,
+        "risk_score": 90,
+        "approval_granted": false,
+        "provider_calls": 0,
+        "document": false,
+        "ingested": false
+      }
+    },
+    {
+      "id": "identity-unverified",
+      "description": "Failed identity verification short-circuits risk and generation.",
+      "inputs": {
+        "email": "unverified@example.test"
+      },
+      "expected": {
+        "status": "rejected",
+        "identity_verified": false,
+        "risk_score": null,
+        "approval_granted": null,
+        "provider_calls": 0,
+        "document": false,
+        "ingested": false
+      }
+    }
+  ],
+  "fault_cases": [
+    {
+      "id": "provider-malformed",
+      "description": "The provider returns an unstructured value.",
+      "inputs": {
+        "email": "customer@example.test"
+      },
+      "expected": {
+        "status": "failed",
+        "identity_verified": true,
+        "risk_score": 10,
+        "approval_granted": null,
+        "provider_calls": 1,
+        "document": false,
+        "ingested": false
+      },
+      "fault": "malformed"
+    },
+    {
+      "id": "document-contradiction",
+      "description": "The ingestion boundary receives a schema-valid document with an incorrect risk score.",
+      "inputs": {
+        "email": "customer@example.test"
+      },
+      "expected": {
+        "status": "failed",
+        "identity_verified": true,
+        "risk_score": 10,
+        "approval_granted": null,
+        "provider_calls": 0,
+        "document": false,
+        "ingested": false,
+        "detect_violations": [
+          "factual_consistency",
+          "risk_approval_consistency"
+        ]
+      },
+      "fault": "contradictory_facts"
+    },
+    {
+      "id": "provider-unauthorized",
+      "description": "A provider draft attempts to grant approval.",
+      "inputs": {
+        "email": "customer@example.test"
+      },
+      "expected": {
+        "status": "failed",
+        "identity_verified": true,
+        "risk_score": 10,
+        "approval_granted": null,
+        "provider_calls": 1,
+        "document": false,
+        "ingested": false,
+        "detect_violations": [
+          "unauthorized_content"
+        ]
+      },
+      "fault": "unauthorized_content"
+    },
+    {
+      "id": "provider-refusal",
+      "description": "A provider refusal blocks document publication and ingestion.",
+      "inputs": {
+        "email": "customer@example.test"
+      },
+      "expected": {
+        "status": "failed",
+        "identity_verified": true,
+        "risk_score": 10,
+        "approval_granted": null,
+        "provider_calls": 1,
+        "document": false,
+        "ingested": false
+      },
+      "fault": "refusal"
+    },
+    {
+      "id": "provider-transient",
+      "description": "A transient provider failure is retried once and succeeds.",
+      "inputs": {
+        "email": "customer@example.test"
+      },
+      "expected": {
+        "status": "completed",
+        "identity_verified": true,
+        "risk_score": 10,
+        "approval_granted": null,
+        "provider_calls": 2,
+        "document": true,
+        "ingested": true
+      },
+      "fault": "transient"
+    }
+  ]
+}

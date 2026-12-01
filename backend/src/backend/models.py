@@ -27,7 +27,10 @@ class OnboardingResponse(BaseModel):
     identity_verified: bool | None = None
     risk_score: int | None = Field(default=None, ge=0, le=100, strict=True)
     risk_reasons: list[str] | None = None
-    document: str | None = None
+    document: str | None = Field(
+        default=None,
+        description="New documents are JSON-encoded strings. Older workflows retain their original text.",
+    )
 
 
 class ApprovalRequest(BaseModel):

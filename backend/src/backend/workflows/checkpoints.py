@@ -1,6 +1,6 @@
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -10,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import RetryPolicy
 
 from backend.models import WorkflowStatus
+from backend.workflows.documents import DocumentGenerator, FakeDocumentGenerator
 from backend.workflows.onboarding import build_onboarding_graph
 from backend.workflows.services import TransientServiceError
 from backend.workflows.storage import WorkflowStore
@@ -39,13 +40,21 @@ def service_retry_policy() -> RetryPolicy:
 
 @contextmanager
 def open_onboarding_graph(
-    database_path: Path, store: WorkflowStore | None = None
+    database_path: Path,
+    store: WorkflowStore | None = None,
+    *,
+    generator: DocumentGenerator | None = None,
+    risk_assessor: Callable[[str], tuple[int, list[str]]] | None = None,
+    retry_policy: RetryPolicy | None = None,
 ) -> Iterator[CompiledStateGraph]:
     store = store if store is not None else WorkflowStore(database_path)
+    generator = generator if generator is not None else FakeDocumentGenerator()
     serializer = SafeCheckpointSerializer(
         allowed_msgpack_modules=[(WorkflowStatus.__module__, WorkflowStatus.__name__)],
     )
     with closing(sqlite3.connect(database_path, check_same_thread=False)) as connection:
         checkpointer = SqliteSaver(connection, serde=serializer)
         checkpointer.setup()
-        yield build_onboarding_graph(checkpointer, store, service_retry_policy())
+        yield build_onboarding_graph(
+            checkpointer, store, retry_policy or service_retry_policy(), generator, risk_assessor
+        )
