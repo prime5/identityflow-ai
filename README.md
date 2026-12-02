@@ -1,12 +1,12 @@
 # IdentityFlow AI
 
-IdentityFlow AI is a backend portfolio project for **synthetic customer onboarding**. It models a workflow that checks identity, assesses risk, pauses for human approval when needed, and generates a document before simulated ingestion. It demonstrates how to keep authorization, workflow state, and recovery under application control while using schema-constrained LLM output for document wording.
+IdentityFlow AI is a portfolio project for **synthetic customer onboarding**. It models a workflow that checks identity, assesses risk, pauses for human approval when needed, and generates a document before simulated ingestion. It demonstrates how to keep authorization, workflow state, and recovery under application control while using schema-constrained LLM output for document wording.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Client["API client or Swagger UI"] --> API["FastAPI and Pydantic"]
+    Client["React frontend, API client or Swagger UI"] --> API["FastAPI and Pydantic"]
     API --> Graph["LangGraph workflow"]
     Graph --> Checks["Synthetic identity and risk checks"]
     Graph --> Documents["Document validation and assembly"]
@@ -78,6 +78,39 @@ curl -sS "$url"
 
 An HTTP `500` can occur after ingestion commits. Check workflow status and reuse the original idempotency key when retrying.
 
+### Frontend
+
+Use Node.js 22.13 or later with npm. Start FastAPI using the commands above, then run these commands from the repository root in a second terminal.
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Open the URL printed by Vite, normally [http://127.0.0.1:5173](http://127.0.0.1:5173). Vite proxies `/health` and `/api/v1` to FastAPI at `http://127.0.0.1:8000` during development. The dashboard checks backend health on load and lets you retry from the browser. Provider credentials are configured in the backend environment.
+
+Submit a synthetic name and country code such as `GB`. With the default offline provider, use `customer@example.test` for completion, `unverified@example.test` for identity rejection, or `high-risk@example.test` to pause for approval. The dashboard infers stage states from the returned snapshot.
+
+For a workflow awaiting approval, choose **Approve** or **Deny** in the local, unauthenticated approval panel. The dashboard checks the latest snapshot after a decision error and never resends an approval automatically. After a timeout, network error, or server failure, the original decision may still execute. If the workflow still awaits approval, use **Refresh workflow** before considering another decision. Lookup and onboarding replay cannot bypass that requirement while the page remains open. A refresh shows only the state observed at that moment. The original request may still be processing, and the UI cannot guarantee exactly-once delivery.
+
+To recover after reloading the browser or restarting FastAPI, enter the workflow UUID under **Recover a workflow**. Keep the same backend SQLite path across restarts. The approval ambiguity warning is held in page memory, so after reloading a page during an uncertain request, consider that the original decision may still execute before sending another one.
+
+Onboarding creation times out in the browser after 35 seconds. The server can still finish processing the submission. Retrying with unchanged details reuses the original idempotency key while that submission and page remain open. If the backend supplies an `X-Workflow-ID` on an error, the dashboard checks that workflow directly.
+
+Run the following from `frontend` to audit, type-check, build, and test.
+
+```sh
+npm audit
+npm audit --omit=dev
+npm run typecheck
+npm run build
+npx playwright install chromium
+npm test
+```
+
+The build writes static assets to `frontend/dist`. The tests start a separate Vite server on port 5174 and mock backend responses, so they can run independently of FastAPI.
+
 ## Tests and evaluation
 
 Run from `backend`:
@@ -109,10 +142,13 @@ backend/
 │   ├── evaluations/   Golden dataset, evaluators, runner, and CLI
 │   └── observability.py
 └── tests/
+frontend/
+├── src/               Dashboard, onboarding form, workflow snapshot, and API client
+└── tests/             API client, health status, and onboarding tests
 ```
 
 ## Limits and next milestones
 
 This local MVP is for synthetic data only. Identity and risk checks are simulated, the approval endpoint is unauthenticated, and SQLite checkpoints are unencrypted. Use one application worker on loopback. Checkpoints and audit writes have separate transaction boundaries, so an audit entry can reflect an attempted decision that the graph did not durably apply. The offline evaluations establish behavior on the golden cases. Any improvement in document quality over the deterministic provider remains unmeasured.
 
-Next milestones include authenticated approvals, clearer evaluation reporting, and an approval and workflow-status UI. See the [backend technical documentation](backend/README.md) for API behavior, recovery windows, retry settings, and live-provider evaluation commands.
+Next milestones include authenticated approvals and clearer evaluation reporting. See the [backend technical documentation](backend/README.md) for API behavior, recovery windows, retry settings, and live-provider evaluation commands.
