@@ -1,4 +1,5 @@
 import logging
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -60,7 +61,7 @@ def test_retry_classification_and_persisted_failure(
         assert assess.call_count == attempts
         store = app.state.workflow_store
         with store.transaction() as db:
-            (workflow_id, status), = db.execute(
+            ((workflow_id, status),) = db.execute(
                 "SELECT workflow_id, status FROM onboarding_runs"
             ).fetchall()
             ingestions = db.execute("SELECT count(*) FROM onboarding_ingestions").fetchone()[0]
@@ -82,7 +83,10 @@ def test_retry_classification_and_persisted_failure(
             assert replay.status_code == 500
             assert replay.json() == response.json()
             assert replay.headers["X-Workflow-ID"] == workflow_id
-            assert client.post(f"{URL}/{workflow_id}/approval", json={"approved": True}).status_code == 409
+            assert (
+                client.post(f"{URL}/{workflow_id}/approval", json={"approved": True}).status_code
+                == 409
+            )
     assert assess.call_count == attempts
     assert "private service details" not in caplog.text
     assert "private service details" not in response.text
@@ -107,11 +111,23 @@ def test_business_rejection_and_denial_are_not_retried(monkeypatch: pytest.Monke
         assert denied.json()["status"] == "rejected"
         store = app.state.workflow_store
         assert [row[0] for row in audit_rows(store, rejected["workflow_id"])] == [
-            "created", "identity_outcome"
+            "created",
+            "identity_outcome",
+            "rejected",
         ]
         assert [row[0] for row in audit_rows(store, waiting["workflow_id"])] == [
-            "created", "identity_outcome", "risk_assessed", "awaiting_approval", "denied"
+            "created",
+            "identity_outcome",
+            "risk_assessed",
+            "awaiting_approval",
+            "denial_attempted",
+            "rejected",
         ]
+        assert audit_rows(store, waiting["workflow_id"])[-1][:3] == (
+            "rejected",
+            "in_progress",
+            "rejected",
+        )
     assert verify.call_count == 2
     assess.assert_called_once_with("high-risk@example.test")
     ingest.assert_not_called()
@@ -149,7 +165,12 @@ def test_ingestion_is_deduplicated_after_lost_response_and_restart(
         assert rows == [(str(workflow_id), fingerprint(body["document"]))]
         names = [row[0] for row in audit_rows(store, str(workflow_id))]
         assert names == [
-            "created", "identity_outcome", "risk_assessed", "ingested", "retry", "completed"
+            "created",
+            "identity_outcome",
+            "risk_assessed",
+            "ingested",
+            "retry",
+            "completed",
         ]
 
 
@@ -186,7 +207,11 @@ def test_concurrent_duplicate_requests_and_conflict_after_restart(
     verify = Mock(side_effect=hold_first_execution)
     monkeypatch.setattr(services, "mock_verify_identity", verify)
     headers = {"Idempotency-Key": "synthetic-client-key"}
-    equivalent = {**CUSTOMER, "full_name": " Synthetic Customer ", "email": " CUSTOMER@EXAMPLE.TEST "}
+    equivalent = {
+        **CUSTOMER,
+        "full_name": " Synthetic Customer ",
+        "email": " CUSTOMER@EXAMPLE.TEST ",
+    }
     with TestClient(app) as client:
         lock = app.state.workflow_lock
         store = app.state.workflow_store
@@ -263,11 +288,16 @@ def test_concurrent_approval_calls_ingestion_once_and_audit_is_private(
             assert db.execute("SELECT count(*) FROM onboarding_ingestions").fetchone() == (1,)
         events = audit_rows(store, workflow_id)
         assert [row[0] for row in events] == [
-            "created", "identity_outcome", "risk_assessed", "awaiting_approval",
-            "approved", "ingested", "completed",
+            "created",
+            "identity_outcome",
+            "risk_assessed",
+            "awaiting_approval",
+            "approval_attempted",
+            "ingested",
+            "completed",
         ]
         assert events[2][1:3] == ("in_progress", "awaiting_approval")
-        assert events[4][1:3] == ("awaiting_approval", "in_progress")
+        assert events[4][1:3] == ("awaiting_approval", None)
         assert all(row[-1].endswith("+00:00") for row in events)
         for sensitive_value in (CUSTOMER["full_name"], email, body["document"]):
             assert sensitive_value not in repr(events)
@@ -298,11 +328,15 @@ def test_restart_reconciles_a_finished_checkpoint_and_an_empty_reservation() -> 
 
 @pytest.mark.parametrize(
     ("email", "outcome"),
-    [("customer@example.test", WorkflowStatus.COMPLETED),
-     ("high-risk@example.test", WorkflowStatus.AWAITING_APPROVAL)],
+    [
+        ("customer@example.test", WorkflowStatus.COMPLETED),
+        ("high-risk@example.test", WorkflowStatus.AWAITING_APPROVAL),
+    ],
 )
 def test_settlement_failure_reconciles_the_checkpoint_without_rerun(
-    email: str, outcome: WorkflowStatus, monkeypatch: pytest.MonkeyPatch,
+    email: str,
+    outcome: WorkflowStatus,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ingest = Mock(wraps=services.ingest_customer)
     verify = Mock(wraps=services.mock_verify_identity)
@@ -424,7 +458,7 @@ with TestClient(app) as client:
     with TestClient(app) as client:
         store = app.state.workflow_store
         with store.transaction() as db:
-            (workflow_id, status), = db.execute(
+            ((workflow_id, status),) = db.execute(
                 "SELECT workflow_id, status FROM onboarding_runs"
             ).fetchall()
             assert status == "outcome_unknown"
@@ -436,7 +470,9 @@ with TestClient(app) as client:
         assert replay.json()["workflow_id"] == workflow_id
         assert replay.json()["status"] == "outcome_unknown"
         assert client.get(f"{URL}/{workflow_id}").json() == replay.json()
-        assert client.post(f"{URL}/{workflow_id}/approval", json={"approved": True}).status_code == 409
+        assert (
+            client.post(f"{URL}/{workflow_id}/approval", json={"approved": True}).status_code == 409
+        )
         events = [row[0] for row in audit_rows(store, workflow_id)]
         assert events.count("ingested") == events.count("outcome_unknown") == 1
         assert "completed" not in events and "failed" not in events
@@ -445,7 +481,8 @@ with TestClient(app) as client:
 
 
 def test_unreadable_checkpoint_is_isolated_and_legacy_failure_is_repaired(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     with TestClient(app) as client:
         store = app.state.workflow_store
@@ -507,7 +544,9 @@ def test_failures_without_known_reservation_omit_correlation_header(
         assert not store.recovery_candidates()
 
         monkeypatch.setattr(
-            app.state.onboarding_graph, "get_state", Mock(side_effect=RuntimeError("checkpoint read"))
+            app.state.onboarding_graph,
+            "get_state",
+            Mock(side_effect=RuntimeError("checkpoint read")),
         )
         workflow_id = uuid4()
         response = client.get(f"{URL}/{workflow_id}")
@@ -523,3 +562,167 @@ def test_openapi_describes_outcome_unknown() -> None:
     assert "outcome_unknown" in schema["components"]["schemas"]["WorkflowStatus"]["enum"]
     headers = schema["paths"][URL]["post"]["parameters"]
     assert any(header["name"] == "idempotency-key" and not header["required"] for header in headers)
+
+
+@pytest.mark.parametrize("receipt", [None, "different document fingerprint"])
+def test_settled_receipt_disagreement_cannot_claim_completion_or_run_again(
+    receipt: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = {"Idempotency-Key": "receipt-check"}
+    with TestClient(app) as client:
+        original = client.post(URL, json=CUSTOMER, headers=headers).json()
+        assert original["status"] == "completed"
+        workflow_id = original["workflow_id"]
+        with app.state.workflow_store.transaction() as db:
+            if receipt is None:
+                db.execute(
+                    "DELETE FROM onboarding_ingestions WHERE workflow_id = ?", (workflow_id,)
+                )
+            else:
+                db.execute(
+                    "UPDATE onboarding_ingestions SET document_fingerprint = ? WHERE workflow_id = ?",
+                    (receipt, workflow_id),
+                )
+
+    with TestClient(app) as client:
+        invoke = Mock(side_effect=AssertionError("replay must not execute graph steps"))
+        monkeypatch.setattr(app.state.onboarding_graph, "invoke", invoke)
+        lookup = client.get(f"{URL}/{workflow_id}")
+        replay = client.post(URL, json=CUSTOMER, headers=headers)
+        assert lookup.status_code == replay.status_code == 200
+        assert (
+            lookup.json()
+            == replay.json()
+            == {
+                "workflow_id": workflow_id,
+                "status": "outcome_unknown",
+                "identity_verified": None,
+                "risk_score": None,
+                "risk_reasons": None,
+                "document": None,
+            }
+        )
+        invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("conflict", ["unexpected-receipt", "claim-conflict"])
+def test_approval_refuses_conflicting_durable_evidence_or_claim(
+    conflict: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with TestClient(app) as client:
+        pending = client.post(URL, json={**CUSTOMER, "email": "high-risk@example.test"}).json()
+        workflow_id = UUID(pending["workflow_id"])
+        store = app.state.workflow_store
+        invoke = Mock(side_effect=AssertionError("must not resume"))
+        monkeypatch.setattr(app.state.onboarding_graph, "invoke", invoke)
+        if conflict == "unexpected-receipt":
+            store.ingest(workflow_id, "contradictory receipt")
+            assert client.get(f"{URL}/{workflow_id}").json()["status"] == "outcome_unknown"
+        else:
+            monkeypatch.setattr(store, "transition", Mock(side_effect=WorkflowTransitionConflict))
+        response = client.post(f"{URL}/{workflow_id}/approval", json={"approved": True})
+        assert response.status_code == 409
+        invoke.assert_not_called()
+        assert all(row[0] != "approval_attempted" for row in audit_rows(store, str(workflow_id)))
+
+
+def test_reconcile_write_failure_preserves_redacted_error_and_recovers_same_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    headers = {"Idempotency-Key": "reconcile-write-failed"}
+    with TestClient(app) as client:
+        store = app.state.workflow_store
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                store, "transition", Mock(side_effect=RuntimeError("private write error"))
+            )
+            response = client.post(URL, json=CUSTOMER, headers=headers)
+        assert response.status_code == 500
+        assert response.json() == {"detail": "Onboarding workflow failed"}
+        workflow_id = response.headers["X-Workflow-ID"]
+        assert "outcome could not be persisted" in caplog.text
+        assert "private write error" not in caplog.text
+        assert client.get(f"{URL}/{workflow_id}").json()["status"] == "in_progress"
+
+        invoke = Mock(side_effect=AssertionError("reconciliation must not replay graph execution"))
+        monkeypatch.setattr(app.state.onboarding_graph, "invoke", invoke)
+        replay = client.post(URL, json=CUSTOMER, headers=headers)
+        assert replay.status_code == 200
+        assert replay.json()["workflow_id"] == workflow_id
+        assert replay.json()["status"] == "completed"
+        invoke.assert_not_called()
+
+
+def test_approval_audit_records_attempt_even_if_decision_checkpoint_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with TestClient(app) as client:
+        pending = client.post(URL, json={**CUSTOMER, "email": "high-risk@example.test"}).json()
+        workflow_id = pending["workflow_id"]
+        store = app.state.workflow_store
+        record = store.record
+
+        def fail_before_node_returns(*args, **kwargs):
+            record(*args, **kwargs)
+            if args[1] == "denial_attempted":
+                raise RuntimeError("fault after durable audit write, before decision checkpoint")
+
+        monkeypatch.setattr(store, "record", fail_before_node_returns)
+        decision = client.post(f"{URL}/{workflow_id}/approval", json={"approved": False})
+        assert decision.status_code == 500
+        assert client.get(f"{URL}/{workflow_id}").json()["status"] == "failed"
+        decisions = [
+            row[:5] for row in audit_rows(store, workflow_id) if row[3] == "human_approval"
+        ]
+        assert decisions == [("denial_attempted", "awaiting_approval", None, "human_approval", 0)]
+        assert all(row[0] != "rejected" for row in audit_rows(store, workflow_id))
+
+
+@pytest.mark.parametrize(
+    ("code", "exception_type"),
+    [
+        (sqlite3.SQLITE_BUSY, services.TransientServiceError),
+        (sqlite3.SQLITE_LOCKED | 0x100, services.TransientServiceError),
+        (sqlite3.SQLITE_READONLY, sqlite3.OperationalError),
+    ],
+)
+def test_ingestion_retries_only_busy_and_locked_sqlite_errors(code, exception_type) -> None:
+    error = sqlite3.OperationalError("synthetic SQLite detail")
+    error.sqlite_errorcode = code
+    store = Mock(spec=WorkflowStore)
+    store.ingest.side_effect = error
+    with pytest.raises(exception_type) as raised:
+        services.ingest_customer(uuid4(), "synthetic document", store)
+    if exception_type is services.TransientServiceError:
+        assert "synthetic SQLite detail" not in str(raised.value)
+    else:
+        assert raised.value is error
+
+
+def test_durable_denial_is_audited_once_when_settlement_recovers(monkeypatch) -> None:
+    with TestClient(app) as client:
+        pending = client.post(URL, json={**CUSTOMER, "email": "high-risk@example.test"}).json()
+        workflow_id = pending["workflow_id"]
+        store = app.state.workflow_store
+        transition = store.transition
+        attempts = 0
+
+        def fail_first_rejection(workflow_id, status, *, expected):
+            nonlocal attempts
+            if status is WorkflowStatus.REJECTED:
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("synthetic settlement failure")
+            transition(workflow_id, status, expected=expected)
+
+        monkeypatch.setattr(store, "transition", fail_first_rejection)
+        approval_url = f"{URL}/{workflow_id}/approval"
+        assert client.post(approval_url, json={"approved": False}).status_code == 500
+        assert client.get(f"{URL}/{workflow_id}").json()["status"] == "rejected"
+        assert client.post(approval_url, json={"approved": True}).status_code == 409
+        events = audit_rows(store, workflow_id)
+        assert [event[0] for event in events if event[0] in ("denial_attempted", "rejected")] == [
+            "denial_attempted",
+            "rejected",
+        ]
+        assert attempts == 2

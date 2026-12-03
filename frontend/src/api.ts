@@ -20,6 +20,15 @@ export type WorkflowStatus =
   | 'failed'
   | 'outcome_unknown'
 
+const workflowStatuses = new Set<string>([
+  'pending', 'in_progress', 'awaiting_approval', 'completed', 'rejected', 'failed', 'outcome_unknown',
+] satisfies WorkflowStatus[])
+
+export function isWorkflowId(value: unknown): value is string {
+  return typeof value === 'string' &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value)
+}
+
 export interface OnboardingResponse {
   workflow_id: string
   status: WorkflowStatus
@@ -105,6 +114,32 @@ function workflowPath(workflowId: string): string {
   return `/api/v1/onboarding/${encodeURIComponent(workflowId)}`
 }
 
+function isWorkflowSnapshot(body: unknown): body is OnboardingResponse {
+  if (typeof body !== 'object' || body === null) return false
+  const { workflow_id, status, identity_verified, risk_score, risk_reasons, document } =
+    body as Record<string, unknown>
+  return isWorkflowId(workflow_id) && typeof status === 'string' && workflowStatuses.has(status) &&
+    (identity_verified === null || typeof identity_verified === 'boolean') &&
+    (risk_score === null || (
+      typeof risk_score === 'number' && Number.isInteger(risk_score) && risk_score >= 0 && risk_score <= 100
+    )) &&
+    (risk_reasons === null || (
+      Array.isArray(risk_reasons) && risk_reasons.every((reason: unknown) => typeof reason === 'string')
+    )) &&
+    (document === null || typeof document === 'string')
+}
+
+async function requestWorkflow(
+  path: string, options: RequestOptions, init: RequestInit, expectedId?: string,
+): Promise<OnboardingResponse> {
+  const body = await request<unknown>(path, options, init)
+  if (!isWorkflowSnapshot(body) ||
+      (expectedId !== undefined && body.workflow_id.toLowerCase() !== expectedId.toLowerCase())) {
+    throw new Error('Unexpected workflow response')
+  }
+  return body
+}
+
 export const api = {
   async getHealth(options: RequestOptions = {}): Promise<HealthResponse> {
     const body = await request<unknown>('/health', options, { cache: 'no-store' })
@@ -121,7 +156,7 @@ export const api = {
   createOnboarding(customer: CustomerRequest, options: CreateOnboardingOptions = {}) {
     const headers = new Headers({ 'Content-Type': 'application/json' })
     if (options.idempotencyKey !== undefined) headers.set('Idempotency-Key', options.idempotencyKey)
-    return request<OnboardingResponse>('/api/v1/onboarding', options, {
+    return requestWorkflow('/api/v1/onboarding', options, {
       method: 'POST',
       headers,
       body: JSON.stringify(customer),
@@ -129,7 +164,7 @@ export const api = {
   },
 
   getOnboarding(workflowId: string, options: RequestOptions = {}) {
-    return request<OnboardingResponse>(workflowPath(workflowId), options, { cache: 'no-store' })
+    return requestWorkflow(workflowPath(workflowId), options, { cache: 'no-store' }, workflowId)
   },
 
   approveOnboarding(
@@ -137,10 +172,10 @@ export const api = {
     approval: ApprovalRequest,
     options: RequestOptions = {},
   ) {
-    return request<OnboardingResponse>(`${workflowPath(workflowId)}/approval`, options, {
+    return requestWorkflow(`${workflowPath(workflowId)}/approval`, options, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(approval),
-    })
+    }, workflowId)
   },
 }

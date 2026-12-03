@@ -179,9 +179,7 @@ def build_onboarding_graph(
     generator: DocumentGenerator,
     risk_assessor: Callable[[str], tuple[int, list[str]]] | None = None,
 ) -> CompiledStateGraph:
-    def audited_node(
-        step: str, node: Callable[[OnboardingState], OnboardingStateUpdate]
-    ):
+    def audited_node(step: str, node: Callable[[OnboardingState], OnboardingStateUpdate]):
         def run(state: OnboardingState, runtime: Runtime) -> OnboardingStateUpdate:
             workflow_id = state["workflow_id"]
             previous = state.get("status", WorkflowStatus.IN_PROGRESS)
@@ -198,8 +196,11 @@ def build_onboarding_graph(
                     "assess_risk": "risk_assessed",
                 }.get(step)
                 if step == "human_approval":
-                    event = "approved" if updates["approval_granted"] else "denied"
-                if event:
+                    event = (
+                        "approval_attempted" if updates["approval_granted"] else "denial_attempted"
+                    )
+                    store.record(workflow_id, event, previous, step=step)
+                elif event:
                     store.record(workflow_id, event, previous, updates.get("status"), step=step)
                 return updates
 

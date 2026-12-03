@@ -71,3 +71,15 @@ test('preserves the status when an intermediary returns a non-JSON error', async
     name: 'ApiError', status: 502, detail: null, workflowId: null,
   })
 })
+
+test('rejects invalid success payloads and snapshots belonging to a different workflow', async () => {
+  const fetch = mock.method(globalThis, 'fetch', async () => Response.json({ ...workflow, status: 'approved' }))
+  await expect(api.createOnboarding(customer)).rejects.toThrow('Unexpected workflow response')
+
+  fetch.mock.mockImplementation(async () => Response.json({ ...workflow, risk_score: 150 }))
+  await expect(api.getOnboarding(workflow.workflow_id)).rejects.toThrow('Unexpected workflow response')
+
+  fetch.mock.mockImplementation(async () => Response.json(workflow))
+  await expect(api.approveOnboarding('a49530a7-a31d-4024-ac80-de66bfea1b55', { approved: true }))
+    .rejects.toThrow('Unexpected workflow response')
+})

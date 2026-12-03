@@ -8,6 +8,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import RetryPolicy
+from langsmith import tracing_context
 
 from backend.models import WorkflowStatus
 from backend.workflows.documents import DocumentGenerator, FakeDocumentGenerator
@@ -52,7 +53,10 @@ def open_onboarding_graph(
     serializer = SafeCheckpointSerializer(
         allowed_msgpack_modules=[(WorkflowStatus.__module__, WorkflowStatus.__name__)],
     )
-    with closing(sqlite3.connect(database_path, check_same_thread=False)) as connection:
+    with (
+        closing(sqlite3.connect(database_path, check_same_thread=False)) as connection,
+        tracing_context(enabled=False, parent=False),
+    ):
         checkpointer = SqliteSaver(connection, serde=serializer)
         checkpointer.setup()
         yield build_onboarding_graph(

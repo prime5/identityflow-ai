@@ -1,0 +1,29 @@
+services:
+  backend:
+    build: ./backend
+    env_file:
+      - path: ${IDENTITYFLOW_BACKEND_ENV_FILE:-./.env.docker}
+        required: false
+        format: raw
+    environment:
+      IDENTITYFLOW_DB_PATH: /var/lib/identityflow/checkpoints.sqlite3
+    volumes:
+      - sqlite-data:/var/lib/identityflow
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 75s
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5173:80"
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  sqlite-data:

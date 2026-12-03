@@ -1,0 +1,150 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      IDENTITYFLOW_DOCUMENT_PROVIDER: fake
+      IDENTITYFLOW_LANGSMITH_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.12.5"
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+          require-checksums: true
+      - name: Install locked dependencies
+        id: dependencies
+        run: uv sync --locked
+      - name: Ruff lint
+        run: uv run --locked ruff check .
+      - name: Ruff format check
+        run: uv run --locked ruff format --check .
+      - name: Run pytest with branch coverage
+        run: uv run --locked pytest -q --cov --cov-report=term-missing --cov-report=json:coverage.json --cov-report=xml:coverage.xml
+      - name: Upload coverage reports
+        if: ${{ !cancelled() && hashFiles('backend/coverage.json', 'backend/coverage.xml') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-coverage
+          path: |
+            backend/coverage.json
+            backend/coverage.xml
+          if-no-files-found: error
+          retention-days: 14
+      - name: Run offline golden evaluations
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: uv run --locked python -m backend.evaluations --provider fake --report evaluation-report.json
+      - name: Upload evaluation report
+        if: ${{ !cancelled() && hashFiles('backend/evaluation-report.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: offline-evaluation-report
+          path: backend/evaluation-report.json
+          if-no-files-found: error
+          retention-days: 14
+
+  frontend:
+    name: Frontend validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked dependencies
+        id: dependencies
+        run: npm ci
+      - name: ESLint
+        run: npm run lint
+      - name: Type-check
+        run: npm run typecheck
+      - name: Build production frontend
+        run: npm run build
+      - name: Install Chromium and system dependencies
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright
+        id: playwright
+        run: npm test -- --trace retain-on-failure
+      - name: Upload Playwright failure diagnostics
+        if: ${{ failure() && steps.playwright.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-failure-diagnostics
+          path: frontend/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+      # Audit reports lower severities too. High and critical findings fail the job.
+      - name: Audit all dependencies
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: npm audit --audit-level=high
+      - name: Audit production dependencies
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: npm audit --omit=dev --audit-level=high
+
+  docker:
+    name: Docker integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate GitHub Actions workflow
+        env:
+          GOBIN: ${{ runner.temp }}/actionlint-bin
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$GOBIN/actionlint" -no-color
+      - name: Install Trivy
+        run: |
+          archive="$RUNNER_TEMP/trivy_0.77.0_Linux-64bit.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            -o "$archive" https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 "$archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+      - name: Build, smoke-test, and scan isolated Compose stack
+        run: python3 scripts/smoke-compose.py --scan-dir runtime-image-scans
+      - name: Upload runtime image vulnerability reports
+        if: ${{ !cancelled() && hashFiles('runtime-image-scans/*.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-image-scans
+          path: runtime-image-scans/*.json
+          if-no-files-found: error
+          retention-days: 14

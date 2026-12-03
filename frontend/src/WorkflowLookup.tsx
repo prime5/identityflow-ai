@@ -1,16 +1,16 @@
 import { useState, type FormEvent } from 'react'
 
-const workflowUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+import { isWorkflowId } from './api'
 
 export function WorkflowLookup({ onLookup }: { onLookup: (id: string) => boolean }) {
   const [workflowId, setWorkflowId] = useState('')
   const [issue, setIssue] = useState<string | null>(null)
-  const invalid = issue !== null && !workflowUuid.test(workflowId.trim())
+  const invalid = issue !== null && !isWorkflowId(workflowId.trim())
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const id = workflowId.trim().toLowerCase()
-    if (!workflowUuid.test(id)) {
+    if (!isWorkflowId(id)) {
       setIssue('Enter a workflow ID in UUID format.')
       const input = event.currentTarget.elements.namedItem('workflowId')
       if (input instanceof HTMLInputElement) input.focus()

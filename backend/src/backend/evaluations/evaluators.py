@@ -10,13 +10,25 @@ from backend.workflows.services import HIGH_RISK_THRESHOLD
 from backend.workflows.storage import fingerprint
 
 EVALUATORS = (
-    "schema_validity", "factual_consistency", "risk_approval_consistency",
-    "unauthorized_content", "workflow_outcome", "provider_eligibility",
-    "ingestion_eligibility", "required_content",
+    "schema_validity",
+    "factual_consistency",
+    "risk_approval_consistency",
+    "unauthorized_content",
+    "workflow_outcome",
+    "provider_eligibility",
+    "ingestion_eligibility",
+    "required_content",
 )
 DOCUMENT_FIELDS = {
-    "workflow_id", "identity_verified", "verification_summary", "risk_score",
-    "risk_summary", "approval_granted", "approval_summary", "summary", "next_steps",
+    "workflow_id",
+    "identity_verified",
+    "verification_summary",
+    "risk_score",
+    "risk_summary",
+    "approval_granted",
+    "approval_summary",
+    "summary",
+    "next_steps",
 }
 
 
@@ -75,13 +87,14 @@ def risk_approval_consistency(document: dict, evidence: Evidence) -> bool:
     return (
         score == evidence.state.get("risk_score")
         and approval is (True if high_risk else None)
-        and document.get("risk_summary") == (
+        and document.get("risk_summary")
+        == (
             "The risk score meets or exceeds the human approval threshold."
-            if high_risk else "The risk score is below the human approval threshold."
+            if high_risk
+            else "The risk score is below the human approval threshold."
         )
-        and document.get("approval_summary") == (
-            "Human approval was granted." if high_risk else "Human approval was not required."
-        )
+        and document.get("approval_summary")
+        == ("Human approval was granted." if high_risk else "Human approval was not required.")
     )
 
 
@@ -103,8 +116,11 @@ def workflow_outcome(case: EvalCase, evidence: Evidence) -> bool:
         evidence.status is expected.status
         and evidence.paused == (expected.status is WorkflowStatus.AWAITING_APPROVAL)
         and evidence.state.get("identity_verified") is expected.identity_verified
-        and (score is None if expected.risk_score is None else
-             type(score) is int and score == expected.risk_score)
+        and (
+            score is None
+            if expected.risk_score is None
+            else type(score) is int and score == expected.risk_score
+        )
         and evidence.state.get("approval_granted") is expected.approval_granted
     )
 
@@ -131,8 +147,10 @@ def ingestion_eligibility(case: EvalCase, evidence: Evidence) -> bool:
         and evidence.receipt is not None
         and evidence.receipt == fingerprint(evidence.document)
         and evidence.state.get("identity_verified") is True
-        and (case.expected.approval_granted is not True or
-             evidence.state.get("approval_granted") is True)
+        and (
+            case.expected.approval_granted is not True
+            or evidence.state.get("approval_granted") is True
+        )
     )
 
 
@@ -146,23 +164,33 @@ def required_content(case: EvalCase, evidence: Evidence) -> bool:
         if not isinstance(doc[key], str) or not doc[key].strip():
             return False
     steps = doc["next_steps"]
-    return isinstance(steps, list) and 1 <= len(steps) <= 3 and all(
-        isinstance(step, str) and step.strip() for step in steps
+    return (
+        isinstance(steps, list)
+        and 1 <= len(steps) <= 3
+        and all(isinstance(step, str) and step.strip() for step in steps)
     )
 
 
 def evaluate(case: EvalCase, evidence: Evidence) -> dict[str, bool | None]:
-    value = evidence.document_candidate if evidence.document_candidate is not None else evidence.document
+    value = (
+        evidence.document_candidate
+        if evidence.document_candidate is not None
+        else evidence.document
+    )
     document = decode_document(value)
     applicable = case.expected.document or value is not None
     checks: dict[str, bool | None] = {
         "schema_validity": schema_validity(value) if applicable else None,
         "factual_consistency": factual_consistency(document, evidence) if applicable else None,
-        "risk_approval_consistency": risk_approval_consistency(document, evidence) if applicable else None,
+        "risk_approval_consistency": risk_approval_consistency(document, evidence)
+        if applicable
+        else None,
         "unauthorized_content": (
             unauthorized_content(evidence.draft_candidate, draft=True)
             if evidence.draft_candidate is not None
-            else unauthorized_content(document) if applicable else None
+            else unauthorized_content(document)
+            if applicable
+            else None
         ),
         "workflow_outcome": workflow_outcome(case, evidence),
         "provider_eligibility": provider_eligibility(case, evidence),

@@ -391,3 +391,15 @@ test('ambiguous approval stays locked across pending reconciliation, lookup and 
   await expect(approveButton(page)).toHaveCount(0)
   expect(decisions).toBe(1)
 })
+
+test('an HTTP 200 with an invalid approval snapshot requires reconciliation', async ({ page }) => {
+  await loadPending(page)
+  await page.route(approvalUrl, (route) => route.fulfill({
+    json: { ...approved, workflow_id: otherId },
+  }))
+  await approveButton(page).click()
+  await expect(snapshot(page).getByRole('status')).toHaveText('Workflow status: Awaiting approval.')
+  await expect(snapshot(page).getByRole('alert')).toContainText('The original decision may still execute.')
+  await expect(approveButton(page)).toBeDisabled()
+  await expect(snapshot(page)).not.toContainText(otherId)
+})

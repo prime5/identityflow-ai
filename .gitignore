@@ -11,6 +11,13 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+# Backend coverage reports
+/backend/.coverage
+/backend/.coverage.*
+/backend/coverage.json
+/backend/coverage.xml
+/runtime-image-scans/
+
 # Local environment secrets
 .env
 .env.*

@@ -105,7 +105,12 @@ def workflow_response(
                 not paused
                 and response.document is None
                 and (
-                    (response.identity_verified is True and assessed and high_risk and approval is False)
+                    (
+                        response.identity_verified is True
+                        and assessed
+                        and high_risk
+                        and approval is False
+                    )
                     or (
                         response.identity_verified is False
                         and score is None
@@ -145,12 +150,19 @@ def checkpoint_outcome(
         return incomplete
 
     response = workflow_response(workflow_id, snapshot.values, paused=paused)
+    return verify_receipt(response, receipt).status
+
+
+def verify_receipt(response: OnboardingResponse, receipt: str | None) -> OnboardingResponse:
     if response.status is WorkflowStatus.COMPLETED:
-        if response.document is None or receipt != fingerprint(response.document):
-            return WorkflowStatus.OUTCOME_UNKNOWN
-    elif receipt is not None:
-        return WorkflowStatus.OUTCOME_UNKNOWN
-    return response.status
+        consistent = response.document is not None and receipt == fingerprint(response.document)
+    else:
+        consistent = receipt is None
+    if not consistent:
+        return OnboardingResponse(
+            workflow_id=response.workflow_id, status=WorkflowStatus.OUTCOME_UNKNOWN
+        )
+    return response
 
 
 def reconcile_workflow(
@@ -163,7 +175,9 @@ def reconcile_workflow(
     try:
         recovered = checkpoint_outcome(graph, store, workflow_id)
     except Exception as exc:
-        logger.error("Onboarding workflow %s could not be read (%s)", workflow_id, type(exc).__name__)
+        logger.error(
+            "Onboarding workflow %s could not be read (%s)", workflow_id, type(exc).__name__
+        )
         recovered = WorkflowStatus.OUTCOME_UNKNOWN
     store.transition(workflow_id, recovered, expected=expected)
     return recovered
@@ -204,9 +218,7 @@ def create_onboarding(
     with request.app.state.workflow_lock:
         with workflow_execution(workflow_id):
             try:
-                reservation = store.reserve(
-                    workflow_id, key_hash, request_fingerprint
-                )
+                reservation = store.reserve(workflow_id, key_hash, request_fingerprint)
             except IdempotencyConflict:
                 reservation = None
         if reservation is None:
@@ -224,9 +236,10 @@ def create_onboarding(
                 return OnboardingResponse(workflow_id=workflow_id, status=persisted_status)
             with workflow_execution(workflow_id, reservation_known=True):
                 snapshot = graph.get_state(workflow_config(workflow_id))
-                return workflow_response(
+                response = workflow_response(
                     workflow_id, snapshot.values, paused=bool(snapshot.interrupts)
                 )
+                return verify_receipt(response, store.ingestion_fingerprint(workflow_id))
 
         with workflow_execution(
             workflow_id,
@@ -240,7 +253,9 @@ def create_onboarding(
                 config=workflow_config(workflow_id),
                 durability="sync",
             )
-            response = workflow_response(workflow_id, result, paused=bool(result.get("__interrupt__")))
+            response = workflow_response(
+                workflow_id, result, paused=bool(result.get("__interrupt__"))
+            )
             store.transition(workflow_id, response.status, expected=WorkflowStatus.IN_PROGRESS)
             return response
 
@@ -248,22 +263,28 @@ def create_onboarding(
 @router.get("/onboarding/{workflow_id}")
 def get_onboarding(workflow_id: UUID, request: Request) -> OnboardingResponse:
     """Read the latest persisted status. This local MVP endpoint is unauthenticated."""
+    store = request.app.state.workflow_store
     with workflow_execution(workflow_id):
-        persisted_status = request.app.state.workflow_store.status(workflow_id)
+        persisted_status = store.status(workflow_id)
     if persisted_status in (
-        WorkflowStatus.IN_PROGRESS, WorkflowStatus.FAILED, WorkflowStatus.OUTCOME_UNKNOWN
+        WorkflowStatus.IN_PROGRESS,
+        WorkflowStatus.FAILED,
+        WorkflowStatus.OUTCOME_UNKNOWN,
     ):
         return OnboardingResponse(workflow_id=workflow_id, status=persisted_status)
     with workflow_execution(workflow_id, reservation_known=persisted_status is not None):
         snapshot = request.app.state.onboarding_graph.get_state(workflow_config(workflow_id))
         if snapshot.created_at is not None:
-            return workflow_response(
+            response = workflow_response(
                 workflow_id,
                 snapshot.values,
                 paused=bool(snapshot.interrupts),
                 running=bool(snapshot.next and not snapshot.interrupts),
                 failed=any(task.error is not None for task in snapshot.tasks),
             )
+            if response.status in (WorkflowStatus.PENDING, WorkflowStatus.IN_PROGRESS):
+                return response
+            return verify_receipt(response, store.ingestion_fingerprint(workflow_id))
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
 
 
@@ -294,12 +315,16 @@ def approve_onboarding(
             )
         with workflow_execution(workflow_id, reservation_known=persisted_status is not None):
             workflow_response(workflow_id, snapshot.values, paused=True)
-            try:
-                store.transition(workflow_id, WorkflowStatus.IN_PROGRESS, expected=persisted_status)
-            except WorkflowTransitionConflict:
-                claimed = False
-            else:
-                claimed = True
+            claimed = False
+            if store.ingestion_fingerprint(workflow_id) is None:
+                try:
+                    store.transition(
+                        workflow_id, WorkflowStatus.IN_PROGRESS, expected=persisted_status
+                    )
+                except WorkflowTransitionConflict:
+                    pass
+                else:
+                    claimed = True
         if not claimed:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT, detail="Workflow is not awaiting approval"

@@ -153,10 +153,12 @@ def test_create_onboarding_handles_malformed_graph_result(
 
 
 def test_customer_request_trims_name_and_email() -> None:
-    customer = CustomerRequest(full_name="  Ada Lovelace  ", email="  ada  ", country="GB")
+    customer = CustomerRequest(
+        full_name="  Ada Lovelace  ", email="  ada@example.test  ", country="GB"
+    )
 
     assert customer.full_name == "Ada Lovelace"
-    assert customer.email == "ada"
+    assert customer.email == "ada@example.test"
 
 
 @pytest.mark.parametrize("field", ["full_name", "email", "country"])
@@ -252,7 +254,9 @@ def test_terminal_workflow_cannot_be_approved(email: str) -> None:
         assert client.get(url).json() == initial.json()
 
 
-@pytest.mark.parametrize("payload", [{}, {"approved": "true"}, {"approved": 1}, {"approved": True, "extra": 1}])
+@pytest.mark.parametrize(
+    "payload", [{}, {"approved": "true"}, {"approved": 1}, {"approved": True, "extra": 1}]
+)
 def test_approval_requires_an_explicit_boolean(payload: dict) -> None:
     with TestClient(app) as client:
         initial = client.post(
@@ -283,9 +287,7 @@ def test_approval_failure_is_private_and_cannot_be_resumed(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     email = "high-risk@example.test"
-    monkeypatch.setattr(
-        FakeDocumentGenerator, "generate", Mock(side_effect=RuntimeError(email))
-    )
+    monkeypatch.setattr(FakeDocumentGenerator, "generate", Mock(side_effect=RuntimeError(email)))
     with TestClient(app) as client:
         initial = client.post("/api/v1/onboarding", json={**CUSTOMER, "email": email})
         assert initial.status_code == 200
@@ -322,3 +324,46 @@ def test_api_disables_external_tracing_even_when_enabled_in_environment(
 
     assert response.status_code == 200
     assert response.json()["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("full_name", None),
+        ("full_name", 42),
+        ("full_name", "a" * 201),
+        ("full_name", "synthetic\u0000private"),
+        ("full_name", "synthetic\ud800private"),
+        ("email", ["private@example.test"]),
+        ("email", "a" * 242 + "@example.test"),
+        ("email", "synthetic-private"),
+        ("email", "synthetic@bad@example.test"),
+        ("email", "synthetic\r\nprivate@example.test"),
+        ("country", "synthetic-private"),
+    ],
+)
+def test_invalid_customer_values_are_not_echoed(field, value, caplog) -> None:
+    import json
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/onboarding",
+            content=json.dumps({**CUSTOMER, field: value}, ensure_ascii=True),
+            headers={"Content-Type": "application/json"},
+        )
+    assert response.status_code == 422
+    [issue] = response.json()["detail"]
+    assert issue["loc"] == ["body", field]
+    assert set(issue) == {"loc", "msg", "type"}
+    assert "synthetic-private" not in response.text + caplog.text
+
+
+def test_approval_validation_redacts_untrusted_field_names_and_values() -> None:
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/onboarding/0f241d95-3b3a-4086-a234-248f11f47d62/approval",
+            json={"approved": True, "synthetic-private-field": "synthetic-private-value"},
+        )
+    assert response.status_code == 422
+    assert "synthetic-private" not in response.text
+    assert response.json()["detail"][0]["loc"] == ["body"]

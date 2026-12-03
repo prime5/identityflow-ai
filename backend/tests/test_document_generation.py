@@ -10,9 +10,9 @@ from fastapi.testclient import TestClient
 from openai import OpenAI
 from pydantic import ValidationError
 
-from backend.main import app
 from backend.evaluations.dataset import load_dataset
 from backend.evaluations.runner import run_case
+from backend.main import app
 from backend.models import WorkflowStatus
 from backend.observability import Observability, ProviderConfig
 from backend.workflows import documents, services
@@ -39,6 +39,7 @@ def sdk_response(
     refusal: str | None = None,
     status: str = "completed",
     usage: dict | None = None,
+    error: dict | None = None,
 ) -> httpx2.Response:
     contents = []
     if text is not None:
@@ -54,10 +55,18 @@ def sdk_response(
             "model": "offline-model",
             "status": status,
             "usage": usage,
+            "error": error,
             "output": [
-                {"id": "msg_offline", "type": "message", "role": "assistant",
-                 "status": status, "content": contents}
-            ] if contents else [],
+                {
+                    "id": "msg_offline",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": status,
+                    "content": contents,
+                }
+            ]
+            if contents
+            else [],
         },
     )
 
@@ -143,9 +152,12 @@ def test_real_provider_gets_only_allowlisted_data_after_approval(select_openai) 
         pending = client.post(URL, json={**CUSTOMER, "email": "high-risk@example.test"})
         assert pending.json()["status"] == "awaiting_approval"
         denied = client.post(URL, json={**CUSTOMER, "email": "high-risk@example.test"})
-        assert client.post(
-            f"{URL}/{denied.json()['workflow_id']}/approval", json={"approved": False}
-        ).json()["status"] == "rejected"
+        assert (
+            client.post(
+                f"{URL}/{denied.json()['workflow_id']}/approval", json={"approved": False}
+            ).json()["status"]
+            == "rejected"
+        )
         assert calls == []
         workflow_id = pending.json()["workflow_id"]
         response = client.post(f"{URL}/{workflow_id}/approval", json={"approved": True})
@@ -166,8 +178,14 @@ def test_real_provider_gets_only_allowlisted_data_after_approval(select_openai) 
     assert len(calls) == 1
     assert json.loads(calls[0]["input"]) == {"risk_band": "high"}
     encoded = json.dumps(calls)
-    for secret in (CUSTOMER["full_name"], CUSTOMER["email"], "high-risk@example.test",
-                   "synthetic-test-key", workflow_id, "Synthetic high-risk scenario"):
+    for secret in (
+        CUSTOMER["full_name"],
+        CUSTOMER["email"],
+        "high-risk@example.test",
+        "synthetic-test-key",
+        workflow_id,
+        "Synthetic high-risk scenario",
+    ):
         assert secret not in encoded
 
 
@@ -176,7 +194,10 @@ def test_real_provider_gets_only_allowlisted_data_after_approval(select_openai) 
     ["refusal", "no-output", "incomplete", "malformed", "invalid-schema", "extra-fact"],
 )
 def test_invalid_provider_output_blocks_ingestion_without_retry(
-    variant, select_openai, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    variant,
+    select_openai,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     marker = "private-response-marker@example.test"
     responses = {
@@ -209,13 +230,18 @@ def test_invalid_provider_output_blocks_ingestion_without_retry(
         ("timeout", True, 2),
         ("rate", True, 2),
         ("server", False, 3),
+        ("failed-response", True, 2),
         ("auth", False, 1),
         ("quota", False, 1),
         ("configuration", False, 1),
     ],
 )
 def test_provider_failure_classification_uses_only_graph_retries(
-    failure, successful_retry, attempts, select_openai, caplog: pytest.LogCaptureFixture,
+    failure,
+    successful_retry,
+    attempts,
+    select_openai,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.INFO)
     attempts_made = 0
@@ -228,6 +254,8 @@ def test_provider_failure_classification_uses_only_graph_retries(
             return sdk_response(text=json.dumps(DRAFT))
         if failure == "timeout":
             raise httpx2.ReadTimeout(secret, request=request)
+        if failure == "failed-response":
+            return sdk_response(status="failed", error={"message": secret, "code": "server_error"})
         status, code = {
             "rate": (429, "rate_limit_exceeded"),
             "server": (503, "server_error"),

@@ -70,7 +70,15 @@ class WorkflowStore:
                (workflow_id, event_type, occurred_at, from_status, to_status, step, attempt)
                VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (workflow_id, event_type, step, attempt) DO NOTHING""",
-            (str(workflow_id), event, datetime.now(UTC).isoformat(), previous, current, step, attempt),
+            (
+                str(workflow_id),
+                event,
+                datetime.now(UTC).isoformat(),
+                previous,
+                current,
+                step,
+                attempt,
+            ),
         )
 
     def record(
@@ -96,9 +104,7 @@ class WorkflowStore:
                 (str(workflow_id), key_hash, request_fingerprint, WorkflowStatus.IN_PROGRESS),
             ).rowcount
             if inserted:
-                self._record(
-                    db, workflow_id, "created", None, WorkflowStatus.IN_PROGRESS, "", 0
-                )
+                self._record(db, workflow_id, "created", None, WorkflowStatus.IN_PROGRESS, "", 0)
                 return workflow_id, WorkflowStatus.IN_PROGRESS, True
 
             stored_id, stored_fingerprint, status = db.execute(
@@ -148,6 +154,7 @@ class WorkflowStore:
             event = {
                 WorkflowStatus.AWAITING_APPROVAL: "awaiting_approval",
                 WorkflowStatus.COMPLETED: "completed",
+                WorkflowStatus.REJECTED: "rejected",
                 WorkflowStatus.FAILED: "failed",
                 WorkflowStatus.OUTCOME_UNKNOWN: "outcome_unknown",
             }.get(status)
@@ -172,8 +179,13 @@ class WorkflowStore:
             ).rowcount
             if inserted:
                 self._record(
-                    db, workflow_id, "ingested",
-                    WorkflowStatus.IN_PROGRESS, WorkflowStatus.IN_PROGRESS, "", 0,
+                    db,
+                    workflow_id,
+                    "ingested",
+                    WorkflowStatus.IN_PROGRESS,
+                    WorkflowStatus.IN_PROGRESS,
+                    "",
+                    0,
                 )
             else:
                 (stored_fingerprint,) = db.execute(

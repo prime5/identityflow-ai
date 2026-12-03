@@ -38,23 +38,33 @@ def test_sanitized_trace_payload_has_no_raw_data_or_arbitrary_model(
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.setenv("IDENTITYFLOW_LANGSMITH_ENABLED", "true")
     monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
-    report = run_evaluation(load_dataset(), FakeDocumentGenerator(), ProviderConfig("fake"),
-                            Observability.from_env())
+    report = run_evaluation(
+        load_dataset(), FakeDocumentGenerator(), ProviderConfig("fake"), Observability.from_env()
+    )
     assert report["passed_cases"] == 12
-    assert connection.request.call_count == report["total_cases"] + report["token_usage"]["total_attempts"]
+    assert (
+        connection.request.call_count
+        == report["total_cases"] + report["token_usage"]["total_attempts"]
+    )
     for call in connection.request.call_args_list:
         assert call.args == ("POST", "/runs")
         payload = json.loads(call.kwargs["body"])
         assert payload["inputs"] == {}
         assert payload["trace_id"] == payload["id"]
         UUID(payload["id"])
-        assert set(payload["extra"]["metadata"]) == {"provider", "model", "prompt_version", "latency_ms"}
+        assert set(payload["extra"]["metadata"]) == {
+            "provider",
+            "model",
+            "prompt_version",
+            "latency_ms",
+        }
         assert "synthetic-langsmith-key" not in call.kwargs["body"]
         assert "@example.test" not in call.kwargs["body"]
     sink = Observability.from_env()
     sink.document_attempt(
-        DocumentAttempt(ProviderConfig("openai", "secret@example.test"), "ok", 34.0,
-                        TokenUsage(1, 2, 3))
+        DocumentAttempt(
+            ProviderConfig("openai", "secret@example.test"), "ok", 34.0, TokenUsage(1, 2, 3)
+        )
     )
     payload = json.loads(connection.request.call_args.kwargs["body"])
     assert payload["extra"]["metadata"]["model"] is None
@@ -62,12 +72,14 @@ def test_sanitized_trace_payload_has_no_raw_data_or_arbitrary_model(
 
 
 def test_trace_failures_never_retry_provider_or_duplicate_ingestion(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setenv("IDENTITYFLOW_LANGSMITH_ENABLED", "true")
     monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic-langsmith-key")
     monkeypatch.setattr(
-        Observability, "_send",
+        Observability,
+        "_send",
         Mock(side_effect=RuntimeError("private trace transport details@example.test")),
     )
     provider = Mock(wraps=FakeDocumentGenerator().generate)
@@ -76,10 +88,15 @@ def test_trace_failures_never_retry_provider_or_duplicate_ingestion(
         headers = {"Idempotency-Key": "observability-failure"}
         result = client.post("/api/v1/onboarding", json=CUSTOMER, headers=headers)
         assert result.status_code == 200
-        assert client.post("/api/v1/onboarding", json=CUSTOMER, headers=headers).json() == result.json()
+        assert (
+            client.post("/api/v1/onboarding", json=CUSTOMER, headers=headers).json()
+            == result.json()
+        )
         with app.state.workflow_store.transaction() as db:
             assert db.execute("SELECT count(*) FROM onboarding_ingestions").fetchone() == (1,)
-            assert db.execute("SELECT count(*) FROM onboarding_audit WHERE event_type = 'retry'").fetchone() == (0,)
+            assert db.execute(
+                "SELECT count(*) FROM onboarding_audit WHERE event_type = 'retry'"
+            ).fetchone() == (0,)
     provider.assert_called_once()
     assert "Sanitized LangSmith trace could not be sent" in caplog.text
     assert "details@example.test" not in caplog.text

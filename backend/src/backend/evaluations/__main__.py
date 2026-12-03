@@ -23,8 +23,10 @@ def main(argv: list[str] | None = None) -> int:
             report = run_evaluation(dataset, generator, config, observability)
         write_report(args.report, report)
     except (OSError, ValueError):
-        print("Evaluation setup failed. Check the dataset, provider credentials, and report path.",
-              file=sys.stderr)
+        print(
+            "Evaluation setup failed. Check the dataset, provider credentials, and report path.",
+            file=sys.stderr,
+        )
         return 2
 
     print(
@@ -36,15 +38,27 @@ def main(argv: list[str] | None = None) -> int:
         f"{report['failed_cases']} failed, {report['execution_errors']} execution errors "
         f"({report['latency_ms']:.0f} ms)"
     )
+    print(f"Overall case pass rate: {report['case_pass_rate']:.1%}")
+    for kind, group in report["groups"].items():
+        print(
+            f"  {kind}: {group['passed_cases']}/{group['total_cases']} passed, "
+            f"{group['failed_cases']} failed, {group['execution_errors']} execution errors"
+        )
     for name, score in report["evaluators"].items():
-        rate = f"{score['pass_rate']:.1%}" if score["pass_rate"] is not None else "n/a"
-        print(f"  {name:27s} {score['passed']}/{score['applicable']}  {rate}")
+        print(
+            f"  {name:27s} {score['passed']}/{score['evaluated']} passed among evaluated, "
+            f"{score['eligible']} known eligible, {score['not_eligible']} ineligible, "
+            f"{score['execution_errors']} execution errors "
+            f"({score['eligibility_unknown']} with unknown eligibility)"
+        )
     for case in report["cases"]:
         if case["result"] != "passed":
-            print(f"  {case['case_id']}: {case['result']} ({', '.join(case['failure_categories'])})")
+            print(
+                f"  {case['case_id']}: {case['result']} ({', '.join(case['failure_categories'])})"
+            )
     print(f"Token usage: {report['token_usage']['availability']}")
     print(f"JSON report: {args.report}")
-    return int(bool(report["failed_cases"] or report["execution_errors"]))
+    return int(not report["success"])
 
 
 if __name__ == "__main__":

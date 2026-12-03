@@ -179,8 +179,14 @@ class OpenAIDocumentGenerator:
                 store=False,
             )
             _attempt_usage.set(TokenUsage.from_sdk(getattr(response, "usage", None)))
-            if response.status == "failed" and response.error and response.error.code in (
-                "server_error", "rate_limit_exceeded",
+            if (
+                response.status == "failed"
+                and response.error
+                and response.error.code
+                in (
+                    "server_error",
+                    "rate_limit_exceeded",
+                )
             ):
                 raise TransientServiceError("Document provider temporarily unavailable")
             if response.status != "completed":

@@ -45,7 +45,7 @@ export function OnboardingForm({ beginOnboarding }: OnboardingFormProps) {
   const [customer, setCustomer] = useState<CustomerRequest>(emptyCustomer)
   const [errors, setErrors] = useState<FieldErrors>({})
   const [issue, setIssue] = useState<{ message: string; workflowId: string | null } | null>(null)
-  const [snapshotReceived, setSnapshotReceived] = useState(false)
+  const [submission, setSubmission] = useState<{ payload: string; snapshotReceived: boolean } | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const inFlight = useRef(false)
   const attempt = useRef<{ payload: string; key: string; snapshotReceived: boolean } | null>(null)
@@ -84,7 +84,7 @@ export function OnboardingForm({ beginOnboarding }: OnboardingFormProps) {
     inFlight.current = true
     setSubmitting(true)
     setIssue(null)
-    setSnapshotReceived(false)
+    setSubmission({ payload, snapshotReceived: false })
     const receiveSnapshot = beginOnboarding()
     try {
       let result: OnboardingResponse
@@ -103,7 +103,7 @@ export function OnboardingForm({ beginOnboarding }: OnboardingFormProps) {
         }
       }
       currentAttempt.snapshotReceived = true
-      setSnapshotReceived(true)
+      setSubmission({ payload, snapshotReceived: true })
       receiveSnapshot(result)
     } catch (error) {
       if (error instanceof ApiError) {
@@ -132,11 +132,11 @@ export function OnboardingForm({ beginOnboarding }: OnboardingFormProps) {
     attempt.current = null
     setCustomer(emptyCustomer)
     setErrors({})
-    setSnapshotReceived(false)
+    setSubmission(null)
   }
 
-  const samePayload = attempt.current?.payload === JSON.stringify(normalizeCustomer(customer))
-  const submitted = samePayload && attempt.current?.snapshotReceived === true
+  const samePayload = submission?.payload === JSON.stringify(normalizeCustomer(customer))
+  const submitted = samePayload && submission?.snapshotReceived === true
   const buttonLabel = submitting ? 'Submitting…' : submitted ? 'Submitted'
     : issue && samePayload ? 'Retry submission' : 'Start onboarding'
 
@@ -166,14 +166,14 @@ export function OnboardingForm({ beginOnboarding }: OnboardingFormProps) {
           ))}
           <div className="form-actions">
             <button className="primary-button" type="submit" disabled={submitted}>{buttonLabel}</button>
-            {snapshotReceived && (
+            {submission?.snapshotReceived && (
               <button type="button" onClick={startNewOnboarding}>Clear form</button>
             )}
           </div>
         </fieldset>
       </form>
       <div role="status" className="form-status">
-        {submitting ? 'Submitting customer details…' : snapshotReceived ? 'Workflow snapshot received.' : ''}
+        {submitting ? 'Submitting customer details…' : submission?.snapshotReceived ? 'Workflow snapshot received.' : ''}
       </div>
       {issue && (
         <div role="alert" className="form-error">

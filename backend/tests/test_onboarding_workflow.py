@@ -6,17 +6,20 @@ from uuid import UUID
 
 import pytest
 from langgraph.types import Command
+from langsmith import get_tracing_context
 
 from backend.models import WorkflowStatus
 from backend.workflows import services
-from backend.workflows.documents import FakeDocumentGenerator, OnboardingDocument
 from backend.workflows.checkpoints import open_onboarding_graph
+from backend.workflows.documents import FakeDocumentGenerator, OnboardingDocument
 from backend.workflows.onboarding import (
     OnboardingInput,
     OnboardingState,
+    after_approval,
     after_identity,
     after_risk,
     generate_document,
+    human_approval,
     ingest_customer,
 )
 
@@ -179,7 +182,11 @@ def test_risk_routing_and_sensitive_nodes_fail_closed(
     monkeypatch.setattr(FakeDocumentGenerator, "generate", generate)
     monkeypatch.setattr(services, "ingest_customer", ingest)
 
-    steps = (after_risk, partial(generate_document, generator=FakeDocumentGenerator()), ingest_customer)
+    steps = (
+        after_risk,
+        partial(generate_document, generator=FakeDocumentGenerator()),
+        ingest_customer,
+    )
     for step in steps:
         with pytest.raises(ValueError):
             step(cast(OnboardingState, state))
@@ -292,3 +299,45 @@ def test_invalid_direct_resume_cannot_reach_sensitive_services(
 
     generate.assert_not_called()
     ingest.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("route", "status", "score", "message"),
+    [
+        (after_risk, WorkflowStatus.IN_PROGRESS, 10, "Unexpected approval before human review"),
+        (after_approval, WorkflowStatus.IN_PROGRESS, 10, "No approval decision was recorded"),
+        (human_approval, WorkflowStatus.AWAITING_APPROVAL, 10, "ineligible for approval"),
+    ],
+)
+def test_invalid_approval_routing_cannot_reach_sensitive_steps(
+    route, status, score, message
+) -> None:
+    state = OnboardingState(
+        workflow_id=WORKFLOW_ID,
+        customer_email=CUSTOMER_EMAIL,
+        status=status,
+        identity_verified=True,
+        risk_score=score,
+    )
+    if route is after_risk:
+        state["approval_granted"] = True
+    with pytest.raises(ValueError, match=message):
+        route(state)
+
+
+def test_direct_graph_context_disables_ambient_langsmith_tracing(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
+    monkeypatch.delenv("LANGCHAIN_API_KEY", raising=False)
+    verifier = services.mock_verify_identity
+
+    def check_context(email):
+        assert get_tracing_context()["enabled"] is False
+        return verifier(email)
+
+    monkeypatch.setattr(services, "mock_verify_identity", check_context)
+    with open_onboarding_graph(tmp_path / "direct.sqlite3") as graph:
+        result = graph.invoke(
+            {"workflow_id": WORKFLOW_ID, "customer_email": CUSTOMER_EMAIL}, CONFIG
+        )
+    assert result["status"] is WorkflowStatus.COMPLETED

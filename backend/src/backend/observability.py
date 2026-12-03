@@ -15,7 +15,9 @@ from backend.workflows.document_prompt import PROMPT_VERSION
 logger = logging.getLogger(__name__)
 
 Provider = Literal["fake", "openai", "fixture"]
-AttemptOutcome = Literal["ok", "transient", "refusal", "invalid_output", "provider_error", "unexpected"]
+AttemptOutcome = Literal[
+    "ok", "transient", "refusal", "invalid_output", "provider_error", "unexpected"
+]
 
 
 @dataclass(frozen=True)
@@ -67,7 +69,12 @@ class Observability:
 
     def document_attempt(self, attempt: DocumentAttempt) -> None:
         if attempt.outcome not in (
-            "ok", "transient", "refusal", "invalid_output", "provider_error", "unexpected"
+            "ok",
+            "transient",
+            "refusal",
+            "invalid_output",
+            "provider_error",
+            "unexpected",
         ):
             return
         self._emit(
@@ -147,7 +154,9 @@ class Observability:
         connection = HTTPSConnection("api.smith.langchain.com", timeout=1.0)
         try:
             connection.request(
-                "POST", "/runs", body=json.dumps(payload),
+                "POST",
+                "/runs",
+                body=json.dumps(payload),
                 headers={"Content-Type": "application/json", "X-Api-Key": self._api_key},
             )
             if not 200 <= connection.getresponse().status < 300:

@@ -1,7 +1,7 @@
 [project]
 name = "backend"
 version = "0.1.0"
-description = "Add your description here"
+description = "Synthetic customer onboarding and approval workflows for IdentityFlow AI"
 readme = "README.md"
 authors = [
     { name = "Pramathesh Malshe", email = "2753613+prime5@users.noreply.github.com" }
@@ -16,9 +16,6 @@ dependencies = [
     "uvicorn[standard]>=0.55.0",
 ]
 
-[project.scripts]
-backend = "backend:main"
-
 [build-system]
 requires = ["uv_build>=0.12.5,<0.13.0"]
 build-backend = "uv_build"
@@ -27,4 +24,22 @@ build-backend = "uv_build"
 dev = [
     "httpx>=0.29.0",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
 ]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
+
+[tool.coverage.run]
+branch = true
+source = ["backend"]
+patch = ["subprocess"]
+
+[tool.coverage.report]
+precision = 2
+fail_under = 93

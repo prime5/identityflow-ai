@@ -47,6 +47,8 @@ Expect HTTP 200 with `completed`, `risk_score: 10`, and a document. Using `unver
 
 These local MVP endpoints are unauthenticated. Bind the server to loopback, use only synthetic customer data, and run a single worker. Workflow creation and approval requests are serialized within that worker. Checkpoints may contain unencrypted customer email and workflow execution data. The mock services only need the email, so full names and countries are excluded from graph input. The interrupt payload contains only the action name. Automatic LangSmith tracing is disabled for API workflow operations.
 
+Direct workflow calls made inside the `open_onboarding_graph` context also disable ambient LangSmith tracing. Callers that construct a lower-level graph or attach their own callbacks are responsible for their tracing configuration. Keep customer values and credentials out of URLs, which can appear in infrastructure access logs.
+
 Start a synthetic high-risk workflow:
 
 ```sh
@@ -66,6 +68,8 @@ curl -sS "$url/approval" -H 'Content-Type: application/json' -d '{"approved":tru
 
 Approval runs document generation and simulated ingestion and returns `completed`. A decision of `{"approved":false}` returns `rejected` without either operation. Both decisions preserve the original score and reasons. Identity rejection cannot be overridden. Lookup and approval return HTTP 404 for unknown workflows. Approval returns HTTP 409 for a workflow without a pending human decision and HTTP 422 for an invalid request body.
 
+Creation accepts a nonempty name of up to 200 characters, an email of up to 254 characters with a single `@` separating nonempty parts, and a two-letter uppercase country code. The email check verifies input shape. It does not establish mailbox ownership or deliverability. Names and emails retain whitespace trimming, including outer spaces and tabs. Embedded control characters and invalid Unicode are rejected. HTTP 422 details include the field location, message, and error type. Raw inputs, validation context, and unrecognized field names are omitted.
+
 ## Retries and recovery
 
 Service nodes use LangGraph's retry policy for failures explicitly classified as transient, with up to three total attempts per node. The simulated ingestion adapter classifies SQLite busy and locked errors as transient. Other exceptions, authorization and state errors, identity rejection, and human denial do not trigger retries. Every attempt re-enters the node's authorization guard. Set `IDENTITYFLOW_RETRY_INITIAL_SECONDS` and `IDENTITYFLOW_RETRY_MAX_SECONDS` to change the base delay and cap (defaults `0.1` and `0.5` seconds). The base delay doubles on the second retry. Native jitter adds up to one second per delay and can be disabled with `IDENTITYFLOW_RETRY_JITTER=false`. Tests use zero delay and disable jitter.
@@ -73,6 +77,8 @@ Service nodes use LangGraph's retry policy for failures explicitly classified as
 Execution errors and retry exhaustion return a generic JSON HTTP 500. The response includes `X-Workflow-ID` only when the server knows the reservation exists. **A 500 does not establish that ingestion failed.** Use the workflow ID to check status and reuse the original idempotency key when retrying a keyed request. A new key starts a separate workflow, which can create another receipt. An unkeyed create has no request-level deduplication.
 
 After an execution error and at restart, the app compares the checkpoint with the ingestion receipt. It restores a consistent terminal result or pending approval, records `failed` when it can establish that an incomplete execution did not ingest, and records `outcome_unknown` when a receipt or unreadable state prevents a definitive result. A completed checkpoint must match the receipt fingerprint. Recovery isolates unreadable checkpoints and never re-executes workflow steps. Neither `failed` nor `outcome_unknown` can be resumed through the approval API.
+
+Lookup and same-key replay also check receipts before reporting settled results. A missing or mismatched completion receipt, or a receipt on a pending approval, is reported as `outcome_unknown`. The approval endpoint refuses to resume a pending workflow that already has a receipt. A lookup of a run still registered as `in_progress` does not reconcile it because work may still be active. If a settlement write failed, replay with the original key or restart the backend to trigger reconciliation.
 
 ## Idempotency and audit
 
@@ -82,8 +88,8 @@ The local database has separate transaction boundaries:
 
 - Reservation and the creation audit event commit together before graph execution. A crash in that gap may leave an empty reservation. Restart marks it failed and keeps the key bound to it.
 - Simulated ingestion atomically inserts a unique workflow ID, a document fingerprint, and its audit event. An equivalent retry returns the same receipt. A conflicting document raises a permanent error. A commit can survive a lost confirmation or a crash before a graph checkpoint. The receipt remains. If recovery cannot establish completion, the workflow reports `outcome_unknown`.
-- LangGraph commits checkpoints separately from the application registry. Settlement and its audit event share a transaction. Restart can recover a completed checkpoint after that checkpoint commits and before settlement commits. A crash before stable checkpoint completion may leave an `outcome_unknown` run with a committed ingestion receipt.
-- Identity, risk, approval, and retry events are written near node execution. Their UTC timestamps, status transitions, and fixed event names are stored in SQLite. The workflow ID, event type, step, and attempt deduplicate logical events where practical. These event writes are separate from graph checkpoints, so an event can precede a lost checkpoint and a crash can omit later events. Audit rows exclude customer fields, documents, and exception messages. An approval or denial event can represent an attempted decision that was not durably applied to the graph, so checkpoint loss can leave contradictory decision events. Reconciling those audit events is deferred technical debt.
+- LangGraph commits checkpoints separately from the application registry. Settlement and its audit event share a transaction. A settled rejection records `rejected` in that transaction, including after recovery of a durable denial. A denial attempt without a durable rejected checkpoint cannot emit the settlement event. A crash before stable checkpoint completion may leave an `outcome_unknown` run with a committed ingestion receipt.
+- Identity, risk, and retry events are written near node execution. Decision events are labeled `approval_attempted` or `denial_attempted` and have no destination status. Use the checkpoint and receipt to confirm the outcome. Historical `approved` and `denied` rows also describe attempts. The workflow ID, event type, step, and attempt deduplicate logical events where practical. Audit writes and graph checkpoints use separate transactions. Audit rows exclude customer fields, documents, and exception messages.
 
 This is a local synthetic-data system. Checkpoints and fingerprints are unencrypted, and hashes of predictable inputs are not anonymization. Running multiple application processes against the same database is unsupported. The single-process lock and conditional SQLite status updates do not provide distributed coordination. Ingestion is simulated locally, and checkpointing and audit writes do not provide exactly-once execution.
 
@@ -105,7 +111,7 @@ Live evaluation can incur OpenAI charges. Fault cases always use deterministic i
 
 Eight deterministic evaluators inspect the published document, candidate output where applicable, trusted checkpoint facts, provider attempts, and durable ingestion receipt. They check schema, factual consistency, risk and approval, unauthorized fields and wording, outcome, provider eligibility, ingestion eligibility, and required content. For fault cases configured to detect a violation, the evaluator passes when it detects the injected contradiction or unauthorized content. No LLM judges security or authorization.
 
-The terminal summary and JSON report include per-case checks, aggregate pass rates, provider/model, dataset and prompt versions, and measured latency. A check is `null` when inapplicable. Execution errors are counted separately and excluded from evaluator denominators. The report includes token counts only when supplied by the SDK, with coverage across attempts. Missing usage is `null`. A partial total includes only reporting attempts, so it cannot establish the total billed usage or cost. Cases with a successful live retry can fail the golden invocation-count assertion, which expects the normal path to use one attempt.
+The reports separate normal workflows, fault injection, and evaluator self-tests that require detection of deliberately corrupted evidence. The overall case pass rate divides passed cases by all cases, including execution errors. Each evaluator reports how many checks were evaluated, known eligible, known ineligible, and blocked by execution errors. Eligibility is reported as unknown when the interrupted case never produced the evidence needed to determine it. The JSON field `evaluated_pass_rate` describes only completed checks. The report includes token counts only when supplied by the SDK, with coverage across attempts. Missing usage is `null`. Cases with a successful live retry can still fail the golden invocation-count assertion, which expects the normal path to use one attempt.
 
 Excerpt from the bundled offline report:
 
@@ -118,8 +124,14 @@ Excerpt from the bundled offline report:
   "passed_cases": 12,
   "failed_cases": 0,
   "execution_errors": 0,
+  "case_pass_rate": 1.0,
+  "success": true,
   "evaluators": {
-    "schema_validity": {"passed": 5, "applicable": 5, "not_applicable": 7, "pass_rate": 1.0}
+    "schema_validity": {
+      "passed": 5, "failed": 0, "eligible": 5, "evaluated": 5, "not_eligible": 7,
+      "execution_errors": 0, "eligible_execution_errors": 0, "eligibility_unknown": 0,
+      "evaluated_pass_rate": 1.0
+    }
   }
 }
 ```

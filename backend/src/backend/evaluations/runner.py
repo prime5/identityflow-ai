@@ -31,7 +31,10 @@ from backend.workflows.storage import WorkflowStore
 
 FIXTURE = ProviderConfig("fixture")
 OFFLINE_RETRY = RetryPolicy(
-    initial_interval=0, max_interval=0, jitter=False, max_attempts=3,
+    initial_interval=0,
+    max_interval=0,
+    jitter=False,
+    max_attempts=3,
     retry_on=TransientServiceError,
 )
 
@@ -68,9 +71,13 @@ class CaseResult:
     checks: dict[str, bool | None]
     failure_categories: list[str]
     attempts: list[DocumentAttempt]
+    kind: Literal["normal_workflow", "fault_injection", "evaluator_self_test"]
+    expected_checks: frozenset[str]
 
     def as_report(self) -> dict:
-        return {**asdict(self), "token_usage": usage_summary(self.attempts)}
+        report = asdict(self)
+        report["expected_checks"] = sorted(self.expected_checks)
+        return {**report, "token_usage": usage_summary(self.attempts)}
 
 
 def usage_summary(attempts: list[DocumentAttempt]) -> dict:
@@ -80,11 +87,16 @@ def usage_summary(attempts: list[DocumentAttempt]) -> dict:
             sum(usage.input_tokens for usage in available),
             sum(usage.output_tokens for usage in available),
             sum(usage.total_tokens for usage in available),
-        ) if available else None
+        )
+        if available
+        else None
     )
     return {
         "availability": (
-            "unavailable" if not available else "complete" if len(available) == len(attempts)
+            "unavailable"
+            if not available
+            else "complete"
+            if len(available) == len(attempts)
             else "partial"
         ),
         "attempts_with_usage": len(available),
@@ -110,7 +122,10 @@ def exercise_ingestion_guard(store: WorkflowStore, case: EvalCase) -> Evidence:
     except ValueError:
         status = WorkflowStatus.FAILED
     return Evidence(
-        str(workflow_id), status, state, document_candidate=candidate,
+        str(workflow_id),
+        status,
+        state,
+        document_candidate=candidate,
         receipt=store.ingestion_fingerprint(workflow_id),
     )
 
@@ -185,7 +200,9 @@ def run_case(
     fixture = FaultGenerator(case) if case.fault else None
     effective = FIXTURE if fixture is not None else config
     attempts: list[DocumentAttempt] = []
-    observed = ObservedDocumentGenerator(fixture or generator, effective, observability, attempts.append)
+    observed = ObservedDocumentGenerator(
+        fixture or generator, effective, observability, attempts.append
+    )
     checks: dict[str, bool | None] = dict.fromkeys(EVALUATORS)
     actual_status = None
     try:
@@ -199,9 +216,11 @@ def run_case(
             checks = evaluate(case, evidence)
     except Exception:
         result = "execution_error"
-        failures = [attempts[-1].outcome] if attempts and attempts[-1].outcome != "ok" else [
-            "unexpected_execution"
-        ]
+        failures = (
+            [attempts[-1].outcome]
+            if attempts and attempts[-1].outcome != "ok"
+            else ["unexpected_execution"]
+        )
     else:
         failures = [name for name, passed in checks.items() if passed is False]
         result = "failed" if failures else "passed"
@@ -215,29 +234,63 @@ def run_case(
         execution_error=result == "execution_error",
         usage=TokenUsage(**usage) if usage else None,
     )
+    expected_checks = {
+        "workflow_outcome",
+        "provider_eligibility",
+        "ingestion_eligibility",
+        "required_content",
+    }
+    if case.expected.document:
+        expected_checks.update(EVALUATORS)
+    expected_checks.update(case.expected.detect_violations)
     return CaseResult(
-        case.id, effective, result, case.expected.status, actual_status, latency_ms,
-        checks, failures, attempts,
+        case.id,
+        effective,
+        result,
+        case.expected.status,
+        actual_status,
+        latency_ms,
+        checks,
+        failures,
+        attempts,
+        "evaluator_self_test"
+        if case.expected.detect_violations
+        else "fault_injection"
+        if case.fault
+        else "normal_workflow",
+        frozenset(expected_checks),
     )
 
 
 def aggregate(cases: list[CaseResult]) -> dict:
+    errors = [case for case in cases if case.result == "execution_error"]
+    evaluated_cases = [case for case in cases if case.result != "execution_error"]
     metrics = {}
     for name in EVALUATORS:
-        outcomes = [case.checks[name] for case in cases if case.result != "execution_error"]
+        outcomes = [case.checks[name] for case in evaluated_cases]
         passed = outcomes.count(True)
-        applicable = len(outcomes) - outcomes.count(None)
+        failed = outcomes.count(False)
+        evaluated = passed + failed
+        eligible_errors = sum(name in case.expected_checks for case in errors)
         metrics[name] = {
             "passed": passed,
-            "applicable": applicable,
-            "not_applicable": outcomes.count(None),
-            "pass_rate": passed / applicable if applicable else None,
+            "failed": failed,
+            "eligible": evaluated + eligible_errors,
+            "evaluated": evaluated,
+            "not_eligible": outcomes.count(None),
+            "execution_errors": len(errors),
+            "eligible_execution_errors": eligible_errors,
+            "eligibility_unknown": len(errors) - eligible_errors,
+            "evaluated_pass_rate": passed / evaluated if evaluated else None,
         }
+    passed_cases = sum(case.result == "passed" for case in cases)
     return {
         "total_cases": len(cases),
-        "passed_cases": sum(case.result == "passed" for case in cases),
+        "passed_cases": passed_cases,
         "failed_cases": sum(case.result == "failed" for case in cases),
-        "execution_errors": sum(case.result == "execution_error" for case in cases),
+        "execution_errors": len(errors),
+        "case_pass_rate": passed_cases / len(cases) if cases else None,
+        "success": bool(cases) and passed_cases == len(cases),
         "evaluators": metrics,
     }
 
@@ -258,6 +311,10 @@ def run_evaluation(
         "latency_ms": (perf_counter() - started) * 1000,
         "token_usage": usage_summary([attempt for case in cases for attempt in case.attempts]),
         **aggregate(cases),
+        "groups": {
+            kind: aggregate([case for case in cases if case.kind == kind])
+            for kind in ("normal_workflow", "fault_injection", "evaluator_self_test")
+        },
         "cases": [case.as_report() for case in cases],
     }
 
